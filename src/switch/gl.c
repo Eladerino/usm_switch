@@ -552,8 +552,18 @@ static void ensure_frame_textures(uint32_t w, uint32_t h) {
     init_post_shaders();
 }
 
+/* Debug "Wireframe mode": the 3D world view's draws in GL_LINE. HUD and menus (pretransformed, or a viewport that
+   is not the full backbuffer) stay filled so the game stays usable, and present_ puts GL_FILL back before the
+   post / frame-gen passes and the overlay. Read once per frame on the render thread. */
+static int g_wireframe, s_poly_line;
+static void poly_mode(int line) {
+    if (line != s_poly_line) glPolygonMode(GL_FRONT_AND_BACK, line ? GL_LINE : GL_FILL), s_poly_line = line;
+}
+
 static void present_(void) {
     if (g_fb) glBindFramebuffer(GL_FRAMEBUFFER, g_fb = 0);
+    poly_mode(0);
+    g_wireframe = options_get_wireframe();
     dump_frame();
 
     /* Clean quit check: if in-game quit flag is set, cleanly exit immediately */
@@ -1546,6 +1556,7 @@ __attribute__((hot)) static void draw_(const DrawCmd* d, uint32_t cmd_size) {
         g_gc[GC_TEX][4] = 0;
     }
     apply_state(rhw);
+    poly_mode(g_wireframe && !rhw && main_view(&st));
     if (k.flags >> 3) gc_reset();  /* debug modes: raw state below */
     if (k.flags >> 3 == 1) glDisable(GL_DEPTH_TEST), glDisable(GL_BLEND), glDisable(GL_STENCIL_TEST), glColorMask(1, 1, 1, 1);
     else if (k.flags >> 3) glDisable(GL_BLEND), glColorMask(1, 1, 1, 1);

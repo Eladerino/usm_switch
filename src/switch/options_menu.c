@@ -82,7 +82,11 @@ static MenuRow s_perf_rows[] = {
 
 static MenuRow s_qol_rows[] = {
     {"Skip intro movies", 0, 2, {"Off", "On"}, "Automatically bypass splash screens"},
-    {"Fast map pause", 0, 2, {"Off", "On"}, "Speed up minimap transition"}
+    {"Fast map pause", 0, 2, {"Off", "On"}, "Speed up minimap transition"},
+    /* [2] read-only note. Rows 0 and 1 had no consumer anywhere in the port (handoff 1.11 D4/D5), so they left the
+       view; they stay in the model so settings.ini keeps its keys and indices never shift. Skip intro comes back
+       when BinkOpen_ can refuse the intro movies (handoff 2.2d). */
+    {"Skip intro / fast map pause", 0, 1, {"Not on Switch yet"}, "Both did nothing on Switch, so they are hidden until they work (read-only)"}
 };
 
 static MenuRow s_system_rows[] = {
@@ -100,7 +104,7 @@ static MenuRow s_system_rows[] = {
 };
 
 static MenuRow s_debug_rows[] = {
-    {"Wireframe mode", 0, 2, {"Off", "On"}, "Render 3D scene in wireframe"},
+    {"Wireframe mode", 0, 2, {"Off", "On"}, "Draws the 3D world as wireframe - HUD and menus stay solid"},
     {"Write session log.txt", 0, 2, {"Off", "On"}, "Writes sdmc:/switch/usm/log.txt, frame report every 2 s - save and relaunch to log the boot"},
     {"Test prompts", 0, 1, {"[ Show sample ]"}, "Show one sample prompt line with live Switch button names"},
     /* RUNTIME (model 3..4): read-only, values built live from s_fps. */
@@ -152,9 +156,11 @@ static const char* header_name(int h) {
     }
 }
 
+/* Graphics [1] Far city fog and [2] Particle detail are out of the view: no consumer exists (handoff 1.11 D1/D2).
+   Fog returns as the unified distance-fog row (handoff 2.1 / section 5). */
 static const int8_t s_graphics_view[] = {
     HDR_PICTURE, 3, 4, 5,
-    HDR_CITY, 0, 1, 2,
+    HDR_CITY, 0,
 };
 static const int8_t s_controls_view[] = {
     HDR_MOVEMENT, 14,
@@ -168,7 +174,7 @@ static const int8_t s_perf_view[] = {
     HDR_HARDWARE, 4, 5, 6,
 };
 static const int8_t s_qol_view[] = {
-    HDR_GENERAL, 0, 1,
+    HDR_GENERAL, 2,
 };
 static const int8_t s_system_view[] = {
     HDR_GENERAL, 0, 1, 2,
