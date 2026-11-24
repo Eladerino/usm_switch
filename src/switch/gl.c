@@ -668,10 +668,11 @@ static void present_(void) {
         timed_swap();
     }
 
+    /* No clear after the swap: the game's own clear_ clears the backbuffer at the start of every frame, so a
+       full colour + depth + stencil clear here (30+ times a second) bought nothing. If a stale frame ever shows
+       through (first frame after a resolution change, a movie, a loading screen), this clear was load-bearing. */
     glDisable(GL_SCISSOR_TEST);
     glColorMask(1, 1, 1, 1), glDepthMask(1), glStencilMask(0xff);
-    glClearColor(0, 0, 0, 1);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
     gc_reset();
 }
 
