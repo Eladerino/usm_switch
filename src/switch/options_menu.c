@@ -182,8 +182,10 @@ static const int8_t s_system_view[] = {
     HDR_GENERAL, 0, 1, 2,
     HDR_SESSION, 3, 4, 5,
 };
+/* Debug [0] Wireframe is out of the view again: wired to glPolygonMode(GL_LINE) it soft-locked the whole title on
+   hardware (2026-11-24 test, F1: presents stopped, log stopped, no crash file). Back only once the hang is understood. */
 static const int8_t s_debug_view[] = {
-    HDR_GENERAL, 0, 1, 2,
+    HDR_GENERAL, 1, 2,
     HDR_RUNTIME, 3, 4,
 };
 
