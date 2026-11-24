@@ -354,6 +354,10 @@ static int s_cur_frame_idx = 0;
 static int s_frame_textures_ready = 0;
 static GLuint s_post_prog = 0;
 static GLuint s_framegen_prog = 0;
+/* The two full-screen passes run every frame: their per-frame uniform locations are looked up once, at link, like
+   program() does for the game's programs (was 10 glGetUniformLocation string lookups per frame in Mesa). Samplers,
+   u_inv_res and u_blend never change and are set once there too. */
+static GLint s_post_fxaa = -1, s_post_sharpen = -1, s_fg_fxaa = -1, s_fg_sharpen = -1;
 
 static GLuint compile_quad_shader(GLenum type, const char* src) {
     GLuint s = glCreateShader(type);
@@ -517,6 +521,21 @@ static void init_post_shaders(void) {
     glLinkProgram(s_framegen_prog);
     glDeleteShader(v2);
     glDeleteShader(f2);
+
+    const float inv_w = 1.0f / (float)SWITCH_SCREEN_W, inv_h = 1.0f / (float)SWITCH_SCREEN_H;
+    glUseProgram(s_post_prog);  /* called from present_, which ends in gc_reset: the state cache is not left stale */
+    glUniform1i(glGetUniformLocation(s_post_prog, "u_tex"), 0);
+    glUniform2f(glGetUniformLocation(s_post_prog, "u_inv_res"), inv_w, inv_h);
+    s_post_fxaa = glGetUniformLocation(s_post_prog, "u_fxaa_level");
+    s_post_sharpen = glGetUniformLocation(s_post_prog, "u_sharpen_mode");
+    glUseProgram(s_framegen_prog);
+    glUniform1i(glGetUniformLocation(s_framegen_prog, "u_tex_cur"), 0);
+    glUniform1i(glGetUniformLocation(s_framegen_prog, "u_tex_prev"), 1);
+    glUniform2f(glGetUniformLocation(s_framegen_prog, "u_inv_res"), inv_w, inv_h);
+    glUniform1f(glGetUniformLocation(s_framegen_prog, "u_blend"), 0.5f);
+    s_fg_fxaa = glGetUniformLocation(s_framegen_prog, "u_fxaa_level");
+    s_fg_sharpen = glGetUniformLocation(s_framegen_prog, "u_sharpen_mode");
+    glUseProgram(0);
 }
 
 static void ensure_frame_textures(uint32_t w, uint32_t h) {
@@ -587,10 +606,8 @@ static void present_(void) {
             glDisable(GL_BLEND);
             glDisable(GL_SCISSOR_TEST);
             glUseProgram(s_post_prog);
-            glUniform1i(glGetUniformLocation(s_post_prog, "u_tex"), 0);
-            glUniform2f(glGetUniformLocation(s_post_prog, "u_inv_res"), 1.0f / (float)SWITCH_SCREEN_W, 1.0f / (float)SWITCH_SCREEN_H);
-            glUniform1i(glGetUniformLocation(s_post_prog, "u_fxaa_level"), fxaa);
-            glUniform1i(glGetUniformLocation(s_post_prog, "u_sharpen_mode"), sharp);
+            glUniform1i(s_post_fxaa, fxaa);
+            glUniform1i(s_post_sharpen, sharp);
             glBindVertexArray(g_main_vao);
             glDrawArrays(GL_TRIANGLES, 0, 3);
         }
@@ -633,16 +650,12 @@ static void present_(void) {
 
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, s_frame_textures[s_cur_frame_idx]);
-        glUniform1i(glGetUniformLocation(s_framegen_prog, "u_tex_cur"), 0);
 
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, s_frame_textures[s_cur_frame_idx ^ 1]);
-        glUniform1i(glGetUniformLocation(s_framegen_prog, "u_tex_prev"), 1);
 
-        glUniform2f(glGetUniformLocation(s_framegen_prog, "u_inv_res"), 1.0f / (float)SWITCH_SCREEN_W, 1.0f / (float)SWITCH_SCREEN_H);
-        glUniform1f(glGetUniformLocation(s_framegen_prog, "u_blend"), 0.5f);
-        glUniform1i(glGetUniformLocation(s_framegen_prog, "u_fxaa_level"), fxaa);
-        glUniform1i(glGetUniformLocation(s_framegen_prog, "u_sharpen_mode"), sharp);
+        glUniform1i(s_fg_fxaa, fxaa);
+        glUniform1i(s_fg_sharpen, sharp);
 
         glBindVertexArray(g_main_vao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
