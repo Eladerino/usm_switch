@@ -95,6 +95,7 @@ static GLuint solid(uint32_t rgba) {
     return t;
 }
 
+static void cache_preload(void);
 static void init_(uint32_t bw, uint32_t bh) {
     static int done;
     g_bw = bw ? bw : W, g_bh = bh ? bh : HGT;
@@ -162,6 +163,7 @@ static void init_(uint32_t bw, uint32_t bh) {
     options_menu_init();
     vlog("gl: Nintendo Switch OpenGL initialized: GL %s, SL %s, Renderer %s\n",
          glGetString(GL_VERSION), glGetString(GL_SHADING_LANGUAGE_VERSION), glGetString(GL_RENDERER));
+    cache_preload();  /* at boot: the shader cache files are read here, not on a program's first use in play */
 
     cg_log = vlog;
     FILE* d = fopen(USM_DIR "gl_cache.txt", "r");
@@ -1017,19 +1019,40 @@ static GLuint compile(GLenum type, const char* src) {
     }
     return s;
 }
-/* Linked programs persist on the memory card (as in mk_wiita): ux0:data/usm/shadercache/<hash of both sources>.bin,
-   so a shader compiles once ever instead of stalling 1-3 s every launch. A changed translator changes the source and
-   so the name. ux0:data/usm/no-shader-cache.txt turns it off. */
-#define CACHE_DIR USM_DIR "shadercache"
-#ifdef __vita__
+/* Linked programs persist (as in mk_wiita): sdmc:/switch/usm/shadercache/<hash of both sources>.bin, so a shader
+   compiles once ever instead of stalling 1-3 s every launch and hitching on first use in play. A changed translator
+   changes the source and so the name. */
+/* On the SD card, not save:/ (journaled and small, and the wrong partition under the NRO: handoff 4.1).
+   sdmc:/switch/usm/no-shader-cache.txt turns it off. */
+#define CACHE_DIR USM_SD_DIR "shadercache"
+#define CACHE_OFF_FILE USM_SD_DIR "no-shader-cache.txt"
+/* File layout: a 16-byte header, then the driver's bytes. A binary only loads with the format the driver
+   returned from glGetProgramBinary (the Vita passes 0, which Mesa rejects), and only on the driver that made it:
+   a Mesa update changes the GL_VERSION / GL_RENDERER hash and every stale file is skipped, then overwritten. */
+typedef struct { uint32_t magic, driver, format, n; } CacheHdr;
+#define CACHE_MAGIC 0x42505355u /* "USPB" */
 static int cache_on(void) {
     static int on = -1;
     if (on < 0) {
-        FILE* f = fopen(USM_DIR "no-shader-cache.txt", "rb");
+        FILE* f = fopen(CACHE_OFF_FILE, "rb");
         on = !f;
         if (f) fclose(f);
+        GLint formats = 0;  /* GL 4.1 core has program binaries, but a driver may still offer zero formats */
+        glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &formats);
+        if (on && formats <= 0) on = 0, vlog("gl: driver offers no program binary formats, shader cache off\n");
     }
     return on;
+}
+static uint32_t cache_driver(void) {
+    static uint32_t h;
+    if (!h) {
+        const char* s[2] = {(const char*)glGetString(GL_VERSION), (const char*)glGetString(GL_RENDERER)};
+        h = 2166136261u;
+        for (int i = 0; i < 2; i++)
+            for (const char* p = s[i] ? s[i] : ""; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
+        h |= 1;
+    }
+    return h;
 }
 static void cache_path(char* out, const char* vs, const char* ps) {
     uint64_t h = 1469598103934665603ull;
@@ -1038,16 +1061,19 @@ static void cache_path(char* out, const char* vs, const char* ps) {
     for (const char* s = ps; *s; s++) h = (h ^ (uint8_t)*s) * 1099511628211ull;
     snprintf(out, 128, CACHE_DIR "/%016llx.bin", (unsigned long long)h);
 }
-/* the whole cache is read into memory once (~130 programs, ~200 KB), as mk_wiita preloads its shaders: a program's
-   first use in play then does no memory card I/O on the render thread */
+/* the whole cache is read into memory once (~130 programs, ~200 KB on the Vita), as mk_wiita preloads its shaders: a
+   program's first use in play then does no card I/O on the render thread. The Switch calls it from init_, at boot */
 typedef struct { char name[24]; void* d; long n; } CacheEnt;
 static CacheEnt* g_cache;
 static int g_ncache = -1;
 static void cache_preload(void) {
+    if (g_ncache >= 0) return;
     g_ncache = 0;
+    if (!cache_on()) return;
+    uint64_t t0 = now_us();
     DIR* dir = opendir(CACHE_DIR);
     if (!dir) return;
-    int cap = 0;
+    int cap = 0, stale = 0;
     for (struct dirent* e; (e = readdir(dir));) {
         if (strlen(e->d_name) >= sizeof g_cache->name) continue;
         char path[128];
@@ -1059,6 +1085,11 @@ static void cache_preload(void) {
         fseek(f, 0, SEEK_SET);
         void* d = n > 0 ? malloc(n) : NULL;
         if (d && fread(d, 1, n, f) == (size_t)n) {
+            const CacheHdr* hd = d;  /* a torn or foreign file is skipped here, not handed to the driver */
+            if (n < (long)sizeof *hd || hd->magic != CACHE_MAGIC || hd->driver != cache_driver() || hd->n != (uint32_t)(n - sizeof *hd)) {
+                stale++, free(d), fclose(f);
+                continue;
+            }
             if (g_ncache == cap) g_cache = realloc(g_cache, (cap = cap ? 2 * cap : 256) * sizeof *g_cache);
             CacheEnt* c = &g_cache[g_ncache++];
             strcpy(c->name, e->d_name), c->d = d, c->n = n, d = NULL;
@@ -1067,7 +1098,7 @@ static void cache_preload(void) {
         fclose(f);
     }
     closedir(dir);
-    vlog("gl: %d cached programs preloaded\n", g_ncache);
+    vlog("gl: %d cached programs preloaded (%d stale skipped) in %.1f ms\n", g_ncache, stale, (now_us() - t0) / 1000.0);
 }
 static int cache_load(GLuint pr, const char* path) {
     if (!*path || !cache_on()) return 0;
@@ -1075,33 +1106,41 @@ static int cache_load(GLuint pr, const char* path) {
     const char* name = strrchr(path, '/') + 1;
     for (int i = 0; i < g_ncache; i++)
         if (!strcmp(g_cache[i].name, name)) {
-            glProgramBinary(pr, 0, g_cache[i].d, (GLsizei)g_cache[i].n);
+            const CacheHdr* hd = g_cache[i].d;
+            glProgramBinary(pr, hd->format, hd + 1, (GLsizei)hd->n);
+            GLint ok = 0;  /* a refused binary leaves the program unlinked: the caller compiles into the same object */
+            glGetProgramiv(pr, GL_LINK_STATUS, &ok);
+            if (!ok) vlog("gl: cached program %s refused by the driver, compiling\n", name);
             free(g_cache[i].d), g_cache[i] = g_cache[--g_ncache];  /* used once: a program is made once per run */
-            return 1;
+            return ok;
         }
     return 0;
 }
 static void cache_save(GLuint pr, const char* path) {
     if (!*path || !cache_on()) return;
-    GLint n = 0;
+    GLint n = 0, linked = 0;
+    glGetProgramiv(pr, GL_LINK_STATUS, &linked);
     glGetProgramiv(pr, GL_PROGRAM_BINARY_LENGTH, &n);
-    if (n <= 0) return;
-    void* d = malloc(n + 64);
+    if (!linked || n <= 0) return;
+    CacheHdr* hd = malloc(sizeof *hd + n + 64);
     GLsizei w = 0;
     GLenum fmt = 0;
-    glGetProgramBinary(pr, n + 64, &w, &fmt, d);
+    glGetProgramBinary(pr, n + 64, &w, &fmt, hd + 1);
     if (w > 0) {
         mkdir(CACHE_DIR, 0777);
-        FILE* f = fopen(path, "wb");
-        if (f) fwrite(d, 1, w, f), fclose(f);
+        hd->magic = CACHE_MAGIC, hd->driver = cache_driver(), hd->format = fmt, hd->n = (uint32_t)w;
+        char tmp[136];  /* written whole, then renamed over: a crash mid-write never leaves a torn .bin */
+        snprintf(tmp, sizeof tmp, "%s.tmp", path);
+        FILE* f = fopen(tmp, "wb");
+        if (f) {
+            int ok = fwrite(hd, 1, sizeof *hd + w, f) == sizeof *hd + (size_t)w;
+            ok &= fclose(f) == 0;
+            if (ok) remove(path), ok = rename(tmp, path) == 0;
+            if (!ok) remove(tmp);
+        }
     }
-    free(d);
+    free(hd);
 }
-#else  /* vpc: no program binaries */
-static void cache_path(char* out, const char* vs, const char* ps) { (void)vs, (void)ps, *out = 0; }
-static int cache_load(GLuint pr, const char* path) { (void)pr, (void)path; return 0; }
-static void cache_save(GLuint pr, const char* path) { (void)pr, (void)path; }
-#endif
 static Prog* program(const Key* k) {
     /* every draw comes here (the map alternates two programs a draw): with a pixel shader the Key is its 6 header words,
        fp is unset. Hashing all 192 bytes one at a time was 10 ms in heavy frames */
@@ -1143,6 +1182,7 @@ static Prog* program(const Key* k) {
             return NULL;
         }
         glAttachShader(pr, v), glAttachShader(pr, f);
+        if (*bin) glProgramParameteri(pr, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
         for (int i = 0; i < 16; i++) {
             char n[8];
             snprintf(n, sizeof n, "i%d", i);

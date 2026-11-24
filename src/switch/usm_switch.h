@@ -9,7 +9,7 @@
 
 #define USM_DIR "save:/"
 /* On the SD card, never in save:/ (journaled, small, and the wrong partition under the NRO): log.txt, log_prev.txt,
-   crash.txt and debug.txt (the log gate), rt_switch.c */
+   crash.txt and debug.txt (the log gate), rt_switch.c; the shader cache, gl.c */
 #define USM_SD_DIR "sdmc:/switch/usm/"
 
 static inline uint32_t G(const void* p) { return p ? (uint32_t)((uintptr_t)p - (uintptr_t)rc_guest) : 0; }
