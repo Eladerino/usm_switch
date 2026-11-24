@@ -40,7 +40,10 @@ static MenuRow s_graphics_rows[] = {
     {"Particle detail", 1, 3, {"Low", "Medium (Default)", "High"}, "Smoke, fire, and explosion effects"},
     {"Resolution mode", 0, 4, {"Native 720p (1280x720) [Crisp]", "1080p Docked (1920x1080)", "Performance 544p (960x544)", "Low 480p (640x480)"}, "Internal 3D rendering resolution - restart the game to apply"},
     {"Anti-Aliasing (FXAA)", 0, 4, {"Off", "Low (Light)", "Medium (Smooth)", "High (Ultra Smooth)"}, "Removes pixelated edges and jaggies from character and city"},
-    {"Rescaling / Sharpening", 0, 4, {"Bilinear", "Bicubic Sharp", "FSR 1.0 (EASU+RCAS)", "FSR Ultra Sharp"}, "Adaptive contrast sharpening & image reconstruction"}
+    /* Was "Rescaling / Sharpening" with Bilinear / Bicubic Sharp / FSR 1.0 (EASU+RCAS) / FSR Ultra Sharp: there is
+       no upscaler and no FSR, only a 5-tap contrast-adaptive sharpen at window resolution (gl.c apply_sharpen),
+       and options 1 and 3 were the same strength. Same indices, so saved sharpen= values keep their meaning. */
+    {"Sharpening", 0, 4, {"Off", "Light", "Strong", "Stronger"}, "Sharpens the final image. No upscaling: lower resolutions are scaled up as they are"}
 };
 
 static MenuRow s_controls_rows[] = {

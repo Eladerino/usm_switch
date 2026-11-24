@@ -446,7 +446,7 @@ static void init_post_shaders(void) {
         "    float lMin = min(lM, min(min(lN, lS), min(lW, lE)));\n"
         "    float lMax = max(lM, max(max(lN, lS), max(lW, lE)));\n"
         "    float contrast = clamp(min(lMin, 2.0 - lMax) / max(lMax, 0.01), 0.0, 1.0);\n"
-        "    float strength = (u_sharpen_mode == 2) ? 0.35 : 0.20;\n"
+        "    float strength = u_sharpen_mode == 3 ? 0.50 : u_sharpen_mode == 2 ? 0.35 : 0.20;\n"
         "    float weight = -sqrt(contrast) * strength;\n"
         "    vec3 sharp = (color + weight * (n + s + w + e)) / (1.0 + 4.0 * weight);\n"
         "    return clamp(sharp, 0.0, 1.0);\n"
