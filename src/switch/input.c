@@ -89,7 +89,10 @@ void input_poll(void) {
         options_menu_update(kDown, g_buttons, g_lstick.x, g_lstick.y);
     }
     s_minus_was_down = minus_down;
-    if (was_open && !options_menu_is_open()) s_swallow = cur_buttons;
+    if (was_open && !options_menu_is_open()) {
+        s_swallow = cur_buttons;
+        vlog("input: overlay closed, holding back buttons %llx until released\n", (unsigned long long)s_swallow);
+    }
     s_swallow &= cur_buttons;  /* a swallowed button is free again once released */
     g_buttons &= ~s_swallow;
 
