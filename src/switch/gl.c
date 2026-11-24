@@ -631,7 +631,10 @@ static void present_(void) {
 
     /* FRAME GENERATION: Generate at most 10 intermediate frames per second to boost 30 FPS to 40 FPS presentation */
     int should_gen = 0;
-    if (fg > 0 && s_frame_textures_ready >= 2 && s_framegen_prog) {
+    /* Not while the overlay menu is open: the generated frame would have to redraw the whole menu a second time
+       (skipping that redraw instead makes the menu flicker at 10 Hz, since the frame-gen pass covers the screen).
+       The FPS counter, drawn when the menu is closed, is a single rect and line, so it stays on generated frames. */
+    if (fg > 0 && s_frame_textures_ready >= 2 && s_framegen_prog && !options_menu_is_open()) {
         static int s_fg_counter = 0;
         s_fg_counter = (s_fg_counter + 1) % 3;
         /* 1 intermediate frame every 3 real frames -> 10 generated + 30 real = 40 FPS presentation */
