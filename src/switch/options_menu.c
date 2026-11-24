@@ -72,7 +72,7 @@ static MenuRow s_controls_rows[] = {
 
 static MenuRow s_perf_rows[] = {
     {"Frame rate cap", 1, 3, {"20 FPS", "30 FPS (Stock)", "40 FPS (Boost)"}, "Target game update rate - 40 FPS shows 30 real frames plus 10 blended ones (turns Frame Generation on)"},
-    {"Frame Generation", 0, 2, {"Off", "On (+10 FPS Boost to 40)"}, "Adds a blended frame after every 3rd real one: 30 real show as 40. Moving things ghost a little (experimental)"},
+    {"Frame Generation", 0, 2, {"Off", "On (+10 FPS Boost to 40)"}, "Adds an in-between frame (a blend of two real ones) every 3rd frame: 30 real show as 40. Moving things ghost a little"},
     {"Display sync (VSync)", 1, 2, {"Off", "On (Double-buffered)"}, "Synchronize frame presentation"},
     {"FPS Counter", 0, 2, {"Hidden", "Visible"}, "On-screen frame rate overlay"},
     {"GPU Performance Profile", 0, 3, {"Stock (307 MHz)", "Boost (384 MHz)", "High (460 MHz)"}, "Official Nintendo GPU clock profile"},

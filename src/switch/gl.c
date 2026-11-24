@@ -598,6 +598,16 @@ static void present_(void) {
         eglSwapInterval(s_display, vsync ? 1 : 0);
     }
 
+    /* FRAME GENERATION: one blended frame per 3 real ones, 30 real + 10 generated = 40 presented.
+       Order matters. The generated frame is a mix of the previous real frame and this one, so in time it sits
+       between them: it has to reach the screen BEFORE this real frame. It used to be swapped after it, so every
+       3rd frame the picture stepped back halfway to the previous frame and then jumped forward again (judder).
+       Now: blend(prev, cur), swap, then this frame. This frame reaches the screen one swap later on those frames;
+       that is the cost of showing an in-between frame at all.
+       Not while the overlay menu is open: the generated frame would have to redraw the whole menu a second time,
+       and skipping that redraw makes the menu flicker, since the frame-gen pass covers the screen. The FPS
+       counter, drawn when the menu is closed, is a single rect and line, so it stays on generated frames. */
+    int should_gen = 0;
     if (need_post_or_fg) {
         ensure_frame_textures(SWITCH_SCREEN_W, SWITCH_SCREEN_H);
 
@@ -608,17 +618,52 @@ static void present_(void) {
         glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, SWITCH_SCREEN_W, SWITCH_SCREEN_H);
         s_frame_textures_ready++;
 
-        /* If Post-Processing (FXAA or Sharpening) is active, pass through s_post_prog */
-        if ((fxaa > 0 || sharp > 0) && s_post_prog) {
+        if (fg > 0 && s_frame_textures_ready >= 2 && s_framegen_prog && s_post_prog && !options_menu_is_open()) {
+            static int s_fg_counter = 0;
+            s_fg_counter = (s_fg_counter + 1) % 3;
+            should_gen = s_fg_counter == 0;
+        }
+
+        glViewport(0, 0, SWITCH_SCREEN_W, SWITCH_SCREEN_H);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_BLEND);
+        glDisable(GL_SCISSOR_TEST);
+        glBindVertexArray(g_main_vao);
+
+        if (should_gen) {
+            /* the in-between frame first: cur on unit 0, prev on unit 1 */
+            glUseProgram(s_framegen_prog);
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, s_frame_textures[s_cur_frame_idx ^ 1]);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, s_frame_textures[s_cur_frame_idx]);
+            glUniform1i(s_fg_fxaa, fxaa);
+            glUniform1i(s_fg_sharpen, sharp);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+
+            options_menu_render(SWITCH_SCREEN_W, SWITCH_SCREEN_H);  /* FPS counter only: the menu is closed */
+            if (g_main_vao) glBindVertexArray(g_main_vao);
+            gc_reset();
+            timed_swap();
+
+            /* the backbuffer is undefined after the swap: this frame is redrawn from its texture below */
             glViewport(0, 0, SWITCH_SCREEN_W, SWITCH_SCREEN_H);
             glDisable(GL_DEPTH_TEST);
             glDisable(GL_CULL_FACE);
             glDisable(GL_BLEND);
             glDisable(GL_SCISSOR_TEST);
+            glBindVertexArray(g_main_vao);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, s_frame_textures[s_cur_frame_idx]);
+        }
+
+        /* This real frame through the post pass. With FXAA and sharpening both off it is a plain copy, needed
+           only after a generated frame (the backbuffer still holds the frame otherwise). */
+        if ((fxaa > 0 || sharp > 0 || should_gen) && s_post_prog) {
             glUseProgram(s_post_prog);
             glUniform1i(s_post_fxaa, fxaa);
             glUniform1i(s_post_sharpen, sharp);
-            glBindVertexArray(g_main_vao);
             glDrawArrays(GL_TRIANGLES, 0, 3);
         }
     } else {
@@ -638,48 +683,6 @@ static void present_(void) {
     gc_reset();
 
     timed_swap();
-
-    /* FRAME GENERATION: Generate at most 10 intermediate frames per second to boost 30 FPS to 40 FPS presentation */
-    int should_gen = 0;
-    /* Not while the overlay menu is open: the generated frame would have to redraw the whole menu a second time
-       (skipping that redraw instead makes the menu flicker at 10 Hz, since the frame-gen pass covers the screen).
-       The FPS counter, drawn when the menu is closed, is a single rect and line, so it stays on generated frames. */
-    if (fg > 0 && s_frame_textures_ready >= 2 && s_framegen_prog && !options_menu_is_open()) {
-        static int s_fg_counter = 0;
-        s_fg_counter = (s_fg_counter + 1) % 3;
-        /* 1 intermediate frame every 3 real frames -> 10 generated + 30 real = 40 FPS presentation */
-        if (s_fg_counter == 0) {
-            should_gen = 1;
-        }
-    }
-
-    if (should_gen) {
-        glViewport(0, 0, SWITCH_SCREEN_W, SWITCH_SCREEN_H);
-        glDisable(GL_DEPTH_TEST);
-        glDisable(GL_CULL_FACE);
-        glDisable(GL_BLEND);
-        glDisable(GL_SCISSOR_TEST);
-        glUseProgram(s_framegen_prog);
-
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, s_frame_textures[s_cur_frame_idx]);
-
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, s_frame_textures[s_cur_frame_idx ^ 1]);
-
-        glUniform1i(s_fg_fxaa, fxaa);
-        glUniform1i(s_fg_sharpen, sharp);
-
-        glBindVertexArray(g_main_vao);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-
-        /* Overlay on generated frame */
-        options_menu_render(SWITCH_SCREEN_W, SWITCH_SCREEN_H);
-        if (g_main_vao) glBindVertexArray(g_main_vao);
-        gc_reset();
-
-        timed_swap();
-    }
 
     /* No clear after the swap: the game's own clear_ clears the backbuffer at the start of every frame, so a
        full colour + depth + stencil clear here (30+ times a second) bought nothing. If a stale frame ever shows
