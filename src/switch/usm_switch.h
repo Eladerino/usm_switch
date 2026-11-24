@@ -8,6 +8,9 @@
 #include "rt.h"
 
 #define USM_DIR "save:/"
+/* On the SD card, never in save:/ (journaled, small, and the wrong partition under the NRO): log.txt, log_prev.txt,
+   crash.txt and debug.txt (the log gate), rt_switch.c */
+#define USM_SD_DIR "sdmc:/switch/usm/"
 
 static inline uint32_t G(const void* p) { return p ? (uint32_t)((uintptr_t)p - (uintptr_t)rc_guest) : 0; }
 static inline void* H(uint32_t a) { return a ? (void*)RC_P(a) : NULL; }
@@ -35,6 +38,7 @@ void apc_run(Ctx* c);
 void vlog(const char* fmt, ...);
 void vcrash(const char* fmt, ...);
 int log_on(void);
+void log_flush(void);
 void* guest_alloc(uint32_t n);
 
 extern uint32_t g_game_bytes;

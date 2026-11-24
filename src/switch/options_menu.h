@@ -23,6 +23,7 @@ int options_get_fps_cap(void);
 int options_get_vsync(void);
 int options_show_fps(void);
 int options_get_wireframe(void);
+int options_get_log(void);  /* Debug "Write session log.txt" row; log_on() also honours sdmc:/switch/usm/debug.txt */
 int options_get_swap_ab(void);
 float options_get_sensitivity(void);
 

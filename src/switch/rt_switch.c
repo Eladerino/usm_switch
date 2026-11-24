@@ -12,23 +12,77 @@
 #include <switch.h>
 
 #include "usm_switch.h"
+#include "options_menu.h"
 
 uint8_t* rc_guest;
 void (*rc_on_trap)(uint32_t at);
 
 static FILE* g_log = NULL;
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_log_flushed;  /* system tick of the last fflush */
+static char g_log_buf[64 * 1024];
 
+/* The log is on when sdmc:/switch/usm/debug.txt exists (the Vita gate: covers boot, before settings.ini is read),
+   in a USM_DEBUG / RC_PROFILE build, or while the Debug tab's "Write session log.txt" row is On. The row is read
+   live, so turning it on mid-session starts the 2 s frame report straight away; the render watchdog
+   (gl.c) is only started at boot, so it needs the row saved On (or debug.txt) before launch. */
 int log_on(void) {
-    return 0;
+    static int file_gate = -1;
+    if (file_gate < 0) {
+#if defined(USM_DEBUG) || defined(RC_PROFILE)
+        file_gate = 1;
+#else
+        FILE* f = fopen(USM_SD_DIR "debug.txt", "r");
+        file_gate = f != NULL;
+        if (f) fclose(f);
+#endif
+    }
+    return file_gate || options_get_log();
 }
 
+/* Caller holds g_log_lock. */
+static void log_flush_locked(void) {
+    if (g_log) fflush(g_log);
+    g_log_flushed = armGetSystemTick();
+}
+
+void log_flush(void) {
+    pthread_mutex_lock(&g_log_lock);
+    log_flush_locked();
+    pthread_mutex_unlock(&g_log_lock);
+}
+
+/* Written to the SD card, not USM_DIR: save:/ is a journaled partition (nothing is visible until
+   fsdevCommitDevice, and its journal is small, so a growing log would fill it), and USM_DIR is the wrong
+   partition under the NRO anyway (handoff 4.1). Lines are buffered (64 KB) and flushed at most once a second,
+   on vcrash, and on options_menu_cleanup (the clean-exit paths): one SD write per line was the cost a log
+   at load time can't afford, a burst of shader / shim notes is hundreds of lines. */
 void vlog(const char* fmt, ...) {
-    (void)fmt;
+    if (!log_on()) return;
+    pthread_mutex_lock(&g_log_lock);
+    if (!g_log) {  /* each launch overwrites log.txt: the one before stays as log_prev.txt */
+        mkdir(USM_SD_DIR, 0777);
+        remove(USM_SD_DIR "log_prev.txt"), rename(USM_SD_DIR "log.txt", USM_SD_DIR "log_prev.txt");
+        g_log = fopen(USM_SD_DIR "log.txt", "w");
+        if (g_log) setvbuf(g_log, g_log_buf, _IOFBF, sizeof g_log_buf), g_log_flushed = armGetSystemTick();
+    }
+    if (g_log) {
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(g_log, fmt, ap);
+        va_end(ap);
+        if (armTicksToNs(armGetSystemTick() - g_log_flushed) >= 1000000000ull) log_flush_locked();
+    }
+    pthread_mutex_unlock(&g_log_lock);
 }
 
 void rc_log(const char* fmt, ...) {
-    (void)fmt;
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    vlog("%s", buf);
 }
 
 void negative_guest(uint32_t a) {
@@ -100,8 +154,19 @@ Ctx* rc_ctx(void) {
     return c ? c : ctx_new(0x100000);
 }
 
+/* Always recorded, log on or off: crash.txt (appended, so a crash loop keeps every line) plus log.txt when on,
+   flushed before the abort() that usually follows. */
 void vcrash(const char* fmt, ...) {
-    (void)fmt;
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    vlog("%s", buf);
+    log_flush();
+    mkdir(USM_SD_DIR, 0777);
+    FILE* f = fopen(USM_SD_DIR "crash.txt", "a");
+    if (f) fprintf(f, "%s", buf), fclose(f);
 }
 
 /* ---- Traps ---- */

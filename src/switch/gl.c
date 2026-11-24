@@ -76,7 +76,17 @@ static double g_dump_every;  /* seconds between frame dumps (dump_frame), 0: off
 static FILE* g_report;       /* open while the frame being dumped draws */
 static Res* g_last_rt;       /* the texture target last drawn into in that frame */
 
-uint64_t g_present_us;  /* render thread: in the cap and the swap, so not work (the report) */
+/* render thread, not work (the report): g_present_us = g_cap_us + g_swap_block_us. The cap is pace()'s sleep, the
+   swap block is eglSwapBuffers waiting for a free buffer (VSync); split so "is the cap or VSync pacing us" is a
+   number. Post-processing and the overlay draw used to sit inside this window and now count as busy time. */
+uint64_t g_present_us, g_cap_us, g_swap_block_us;
+static inline uint64_t present_now_us(void) { return armTicksToNs(armGetSystemTick()) / 1000ull; }
+static void timed_swap(void) {
+    uint64_t t = present_now_us();
+    eglSwapBuffers(s_display, s_surface);
+    t = present_now_us() - t;
+    g_swap_block_us += t, g_present_us += t;
+}
 static GLuint solid(uint32_t rgba) {
     GLuint t;
     glGenTextures(1, &t);
@@ -538,6 +548,10 @@ static void present_(void) {
     s_last_real_us = t;
 
     pace();
+    {
+        uint64_t slept = present_now_us() - t;
+        g_cap_us += slept, g_present_us += slept;
+    }
 
     int cap = options_get_fps_cap();
     int fg = options_get_frame_gen();
@@ -594,8 +608,7 @@ static void present_(void) {
     if (g_main_vao) glBindVertexArray(g_main_vao);
     gc_reset();
 
-    eglSwapBuffers(s_display, s_surface);
-    g_present_us += (armTicksToNs(armGetSystemTick()) / 1000ull) - t;
+    timed_swap();
 
     /* FRAME GENERATION: Generate at most 10 intermediate frames per second to boost 30 FPS to 40 FPS presentation */
     int should_gen = 0;
@@ -637,7 +650,7 @@ static void present_(void) {
         if (g_main_vao) glBindVertexArray(g_main_vao);
         gc_reset();
 
-        eglSwapBuffers(s_display, s_surface);
+        timed_swap();
     }
 
     glDisable(GL_SCISSOR_TEST);

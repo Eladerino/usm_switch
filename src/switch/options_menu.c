@@ -98,7 +98,7 @@ static MenuRow s_system_rows[] = {
 
 static MenuRow s_debug_rows[] = {
     {"Wireframe mode", 0, 2, {"Off", "On"}, "Render 3D scene in wireframe"},
-    {"Write session log.txt", 0, 2, {"Off", "On"}, "Write detailed diagnostic logs to SD"},
+    {"Write session log.txt", 0, 2, {"Off", "On"}, "Writes sdmc:/switch/usm/log.txt, frame report every 2 s - save and relaunch to log the boot"},
     {"Test prompts", 0, 1, {"[ Show sample ]"}, "Show one sample prompt line with live Switch button names"},
     /* RUNTIME (model 3..4): read-only, values built live from s_fps. */
     {"FPS", 0, 1, {"-"}, "Presented frames per second, generated frames included (read-only)"},
@@ -347,6 +347,7 @@ void options_menu_cleanup(void) {
         s_apm_inited = false;
         vlog("options: GPU profile restored to stock (307 MHz)\n");
     }
+    log_flush();  /* every clean exit path passes through here before svcExitProcess, which skips stdio's atexit flush */
 }
 
 float options_get_view_distance(void) {
@@ -386,6 +387,10 @@ int options_get_fxaa(void) {
 
 int options_get_sharpen(void) {
     return s_graphics_rows[5].cur;
+}
+
+int options_get_log(void) {
+    return s_debug_rows[1].cur;
 }
 
 int options_get_wireframe(void) {
