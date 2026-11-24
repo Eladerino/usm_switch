@@ -601,11 +601,13 @@ void options_menu_update(uint64_t kDown, uint64_t kHeld, int32_t lx, int32_t ly)
         return;
     }
 
-    if (kDown & back_btn()) {
+    /* Plus closes too: it is the button a player reaches for to get out of a menu. input.c swallows it until
+       released, so the same press does not also pause the game behind the overlay. */
+    if (kDown & (back_btn() | HidNpadButton_Plus)) {
         g_open = 0;
         apply_pending_clocks();
         s_armed_row = -1;
-        vlog("options_menu: closed by back button\n");
+        vlog("options_menu: closed by %s\n", kDown & HidNpadButton_Plus ? "Plus" : "back button");
         return;
     }
 

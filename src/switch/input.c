@@ -54,6 +54,10 @@ static pthread_mutex_t s_poll_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t s_last_poll_us = 0;
 static u64 s_prev_buttons = 0;
 static int s_minus_was_down = 0;
+/* Buttons held at the moment the overlay closes. While the menu is open the game sees nothing, so a button still
+   down on close (A or B for Back, Plus, Minus, L/R from switching tabs) would reach the game as a fresh press: close
+   with A and Spidey does the A action, close with Plus and the game pauses. Each stays masked until released. */
+static u64 s_swallow = 0;
 
 void input_poll(void) {
     pthread_mutex_lock(&s_poll_mutex);
@@ -73,16 +77,21 @@ void input_poll(void) {
     g_lstick = padGetStickPos(&pad, 0);
     g_rstick = padGetStickPos(&pad, 1);
 
-    int minus_down = (cur_buttons & HidNpadButton_Minus) != 0 ||
-                     ((cur_buttons & (HidNpadButton_L | HidNpadButton_R | HidNpadButton_Plus)) ==
-                      (HidNpadButton_L | HidNpadButton_R | HidNpadButton_Plus));
+    /* Minus alone toggles the overlay. The old L+R+Plus chord is gone: L and R are web zip / web swing, so
+       mashing them and reaching for Plus to pause opened the overlay instead, mid-swing. It added no way in
+       that Minus does not already give. */
+    int was_open = options_menu_is_open();
+    int minus_down = (cur_buttons & HidNpadButton_Minus) != 0;
     if (minus_down && !s_minus_was_down) {
         options_menu_toggle();
-        vlog("options_menu: Minus / L+R+Plus pressed! g_open = %d\n", options_menu_is_open());
-    } else if (options_menu_is_open()) {
+        vlog("options_menu: Minus pressed, g_open = %d\n", options_menu_is_open());
+    } else if (was_open) {
         options_menu_update(kDown, g_buttons, g_lstick.x, g_lstick.y);
     }
     s_minus_was_down = minus_down;
+    if (was_open && !options_menu_is_open()) s_swallow = cur_buttons;
+    s_swallow &= cur_buttons;  /* a swallowed button is free again once released */
+    g_buttons &= ~s_swallow;
 
     if (options_menu_is_open()) {
         g_buttons = 0;
@@ -121,14 +130,33 @@ void input_poll(void) {
     pthread_mutex_unlock(&s_poll_mutex);
 }
 
-#define poll input_poll
+/* The game's DirectInput thread reads what input_poll writes, and input_poll also runs on the render thread
+   (present_). Readers take a copy under the same mutex: the sticks are two int32 each and g_keys is rebuilt from
+   zero on every poll, so an unlocked read could see a new X with an old Y, or a key momentarily released. */
+typedef struct {
+    u64 buttons;
+    HidAnalogStickState l, r;
+    uint8_t keys[256], mouse[2];
+} InputSnap;
+
+static void poll(InputSnap* s) {
+    input_poll();
+    pthread_mutex_lock(&s_poll_mutex);
+    s->buttons = g_buttons, s->l = g_lstick, s->r = g_rstick;
+    memcpy(s->keys, g_keys, sizeof s->keys);
+    memcpy(s->mouse, g_mouse, sizeof s->mouse);
+    pthread_mutex_unlock(&s_poll_mutex);
+}
 
 static int dev_kind(Ctx* c) { return (int)LD32(ARG(0) + 8); }
 
+#define DEADZONE 3500
 static int32_t axis(int v, int i) {
-    /* v: -32768..32767
-       Deadzone: +/- 3500 */
-    if (v > -3500 && v < 3500) v = 0;
+    /* v: -32768..32767. Inside +/- DEADZONE reads as centred; past it the rest of the travel is stretched back
+       over the full range, so output ramps from 0 at the deadzone edge. Without the rescale the stick jumped
+       from 0 straight to ~11 % deflection: no slow walk, and the camera started at a minimum speed. */
+    if (v > -DEADZONE && v < DEADZONE) v = 0;
+    else v = (int)((v > 0 ? v - DEADZONE : v + DEADZONE) * (32768.0 / (32768.0 - DEADZONE)));
     double t = (v + 32768.0) / 65535.0;
     if (t < 0.0) t = 0.0;
     if (t > 1.0) t = 1.0;
@@ -136,7 +164,10 @@ static int32_t axis(int v, int i) {
 }
 
 static void pad_state(uint32_t out, uint32_t cb) {
-    poll();
+    InputSnap in;
+    poll(&in);
+    const u64 g_buttons = in.buttons;  /* shadow the shared state: everything below reads the snapshot */
+    const HidAnalogStickState g_lstick = in.l, g_rstick = in.r;
 
     int rx = g_rstick.x;
     int ry = g_rstick.y;
@@ -213,9 +244,10 @@ static void pad_state(uint32_t out, uint32_t cb) {
 static void dev_GetDeviceState(Ctx* c) {
     uint32_t cb = ARG(1), out = ARG(2);
     memset(H(out), 0, cb);
+    InputSnap in;
     if (dev_kind(c) == DEV_PAD) pad_state(out, cb);
-    else if (dev_kind(c) == DEV_KEYBOARD) poll(), memcpy(H(out), g_keys, cb < 256 ? cb : 256);
-    else if (dev_kind(c) == DEV_MOUSE && cb >= 14) poll(), ST8(out + 12, g_mouse[0]), ST8(out + 13, g_mouse[1]);
+    else if (dev_kind(c) == DEV_KEYBOARD) poll(&in), memcpy(H(out), in.keys, cb < 256 ? cb : 256);
+    else if (dev_kind(c) == DEV_MOUSE && cb >= 14) poll(&in), ST8(out + 12, in.mouse[0]), ST8(out + 13, in.mouse[1]);
     c->eax = 0;
 }
 
@@ -223,9 +255,13 @@ static void dev_GetDeviceData(Ctx* c) {
     uint32_t sz = ARG(1), out = ARG(2), pn = ARG(3), flags = ARG(4);
     uint32_t max = pn ? LD32(pn) : 0, n = 0;
     int peek = (flags & 1) != 0;
+    InputSnap in;
+    poll(&in);
+    const uint8_t* g_keys = in.keys;  /* shadow the shared state: the loops below read the snapshot */
+    const uint8_t* g_mouse = in.mouse;
+    const u64 g_buttons = in.buttons;
 
     if (dev_kind(c) == DEV_KEYBOARD) {
-        poll();
         for (int k = 0; k < 256; k++) {
             if (g_keys[k] == g_prev[k]) continue;
             if (out && n < max) {
@@ -239,7 +275,6 @@ static void dev_GetDeviceData(Ctx* c) {
             n++;
         }
     } else if (dev_kind(c) == DEV_PAD) {
-        poll();
         u64 btn_jump = options_get_swap_ab() ? HidNpadButton_A : HidNpadButton_B;
         u64 btn_act  = options_get_swap_ab() ? HidNpadButton_B : HidNpadButton_A;
         const u64 map[10] = {
@@ -268,7 +303,6 @@ static void dev_GetDeviceData(Ctx* c) {
             n++;
         }
     } else if (dev_kind(c) == DEV_MOUSE) {
-        poll();
         for (int k = 0; k < 2; k++) {
             if (g_mouse[k] == g_mprev[k]) continue;
             if (out && n < max) {
