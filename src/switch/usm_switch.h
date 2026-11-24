@@ -2,6 +2,7 @@
    Maps 32-bit guest x86 memory, threads, and Windows/Direct3D shims onto Horizon. */
 #pragma once
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <switch.h>
 
@@ -40,6 +41,11 @@ void vcrash(const char* fmt, ...);
 int log_on(void);
 void log_flush(void);
 void* guest_alloc(uint32_t n);
+/* util.c: crash-safe whole-file writes. f = file_begin(path, tmp, sizeof tmp); fprintf(f, ...);
+   ok = file_commit(f, tmp, path). Readers call file_recover(path) before fopen. */
+FILE* file_begin(const char* path, char* tmp, unsigned n);
+int file_commit(FILE* f, const char* tmp, const char* path);
+void file_recover(const char* path);
 
 extern uint32_t g_game_bytes;
 void* game_mem(void* p);

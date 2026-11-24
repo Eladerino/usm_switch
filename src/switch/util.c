@@ -292,3 +292,32 @@ int g_shim_verbose = 0;
 int pipe_skip_unbind(void) { return 0; }
 void pipe_fence_d3d(void) {}
 
+/* Whole-file replace for the port's own small files (settings.ini, registry.txt, resolution.txt). They used to be
+   rewritten in place with fopen("w"): a crash or HOME > Close mid-write left a truncated file, and the loaders then
+   quietly fell back to defaults (rebinds and options lost, no message). Even on the journaled save:/ that can land,
+   because any guest file close commits the partition (shims_kernel32.c / shims_crt.c) while a write is half done.
+   Now: write <path>.tmp in full, then swap it in. Horizon's rename does not replace an existing file, so the old
+   one is removed first; a crash between the two leaves just the complete .tmp, which file_recover promotes on the
+   next read. A crash while the .tmp is written leaves the old file as it was. */
+FILE* file_begin(const char* path, char* tmp, unsigned n) {
+    snprintf(tmp, n, "%s.tmp", path);
+    return fopen(tmp, "w");
+}
+
+int file_commit(FILE* f, const char* tmp, const char* path) {
+    int ok = !ferror(f);
+    ok &= fclose(f) == 0;
+    if (ok) remove(path), ok = rename(tmp, path) == 0;
+    if (!ok) {
+        remove(tmp);
+        vlog("file: could not write %s\n", path);
+    }
+    return ok;
+}
+
+void file_recover(const char* path) {
+    char tmp[256];
+    struct stat st;
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (stat(path, &st) != 0 && stat(tmp, &st) == 0 && rename(tmp, path) == 0) vlog("file: recovered %s from %s\n", path, tmp);
+}

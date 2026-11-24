@@ -191,9 +191,14 @@ int main(int argc, char* argv[]) {
         info.owner_id = app_id;
         info.save_data_space_id = FsSaveDataSpaceId_User;
 
-        fsCreateSaveDataFileSystem(&attr, &info, &meta);
+        Result crc = fsCreateSaveDataFileSystem(&attr, &info, &meta);
         rc = fsdevMountSaveData("save", app_id, uid);
+        vlog("save: no save data, created it (%08x), mount %08x\n", (unsigned)crc, (unsigned)rc);
     }
+    /* Still unmounted: USM_DIR stays "save:/" (the runtime switch is handoff 4.1, undecided), so settings, registry
+       and game saves cannot be written this session. Said in the log, and the overlay's Save row reports the
+       failure instead of claiming success. */
+    if (R_FAILED(rc)) vlog("save: NO save partition (%08x): settings and saves will not be kept this session\n", (unsigned)rc);
 
     if (R_SUCCEEDED(rc)) {
         mkdir("save:/Activision", 0777);

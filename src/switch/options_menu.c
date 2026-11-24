@@ -448,19 +448,25 @@ static void reset_defaults(void) {
     s_debug_rows[2].cur = 0; /* Test prompts is one-shot, no stored state */
 }
 
-static void save_settings(void) {
+/* 1 when both files were written (crash-safe, util.c file_begin / file_commit) and committed */
+static int save_settings(void) {
+    char tmp[64];
+    int ok = 1;
     /* Save resolution choice to resolution.txt */
     static const char* kResNames[] = {"1280x720", "1920x1080", "960x544", "640x480"};
     int r_idx = s_graphics_rows[3].cur;
     if (r_idx >= 0 && r_idx < 4) {
-        FILE* rf = fopen(USM_DIR "resolution.txt", "w");
+        FILE* rf = file_begin(USM_DIR "resolution.txt", tmp, sizeof tmp);
         if (rf) {
             fprintf(rf, "%s\n", kResNames[r_idx]);
-            fclose(rf);
-        }
+            ok &= file_commit(rf, tmp, USM_DIR "resolution.txt");
+        } else ok = 0;
     }
-    FILE* f = fopen(USM_DIR "settings.ini", "w");
-    if (!f) return;
+    FILE* f = file_begin(USM_DIR "settings.ini", tmp, sizeof tmp);
+    if (!f) {
+        vlog("options: cannot open %s for writing\n", tmp);
+        return 0;
+    }
     fprintf(f, "[graphics]\nview_dist=%d\nfog=%d\nparticles=%d\nres=%d\nfxaa=%d\nsharpen=%d\n\n",
             s_graphics_rows[0].cur, s_graphics_rows[1].cur, s_graphics_rows[2].cur, s_graphics_rows[3].cur,
             s_graphics_rows[4].cur, s_graphics_rows[5].cur);
@@ -472,12 +478,14 @@ static void save_settings(void) {
             s_qol_rows[0].cur, s_qol_rows[1].cur);
     fprintf(f, "[debug]\nwireframe=%d\nlog=%d\n",
             s_debug_rows[0].cur, s_debug_rows[1].cur);
-    fclose(f);
-    fsdevCommitDevice("save");
-    vlog("options: settings saved to " USM_DIR "settings.ini\n");
+    ok &= file_commit(f, tmp, USM_DIR "settings.ini");
+    ok &= R_SUCCEEDED(fsdevCommitDevice("save"));
+    vlog("options: settings %s " USM_DIR "settings.ini\n", ok ? "saved to" : "NOT saved to");
+    return ok;
 }
 
 static void load_settings(void) {
+    file_recover(USM_DIR "settings.ini");
     FILE* f = fopen(USM_DIR "settings.ini", "r");
     if (!f) f = fopen("romfs:/settings.ini", "r");
     if (!f) return;
@@ -635,8 +643,9 @@ void options_menu_update(uint64_t kDown, uint64_t kHeld, int32_t lx, int32_t ly)
     if (!(kDown & confirm_btn())) return;
     int row_key = g_tab * 64 + midx;
     if (g_tab == TAB_SYSTEM && midx == 0) {
-        save_settings();
-        set_status("Settings saved to SD (settings.ini & resolution.txt)", 4000);
+        /* Only claim it when it happened: with no save partition mounted every write fails (handoff 1.9) */
+        if (save_settings()) set_status("Settings saved (settings.ini & resolution.txt)", 4000);
+        else set_status("Save failed - settings.ini could not be written", 4000);
     } else if (g_tab == TAB_SYSTEM && (midx == 1 || midx == 2)) {
         if (s_armed_row != row_key || now > s_armed_until) {
             s_armed_row = row_key;

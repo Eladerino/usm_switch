@@ -28,15 +28,23 @@ static pthread_mutex_t g_reg_m = PTHREAD_MUTEX_INITIALIZER;
 static RegVal* reg_find(const char* path);
 static void reg_defaults(void);
 static int g_reg_dirty;
-static void reg_save(void);
+static int reg_save(void);
 static void reg_load(void) {
     if (g_nreg >= 0) return;
     g_nreg = 0;
+    file_recover(REG_FILE);
     FILE* f = fopen(REG_FILE, "r");
     if (!f) f = fopen("romfs:/registry.txt", "r");
     if (!f) { reg_defaults(); reg_save(); return; }
     char line[800];
     while (g_nreg < 256 && fgets(line, sizeof line, f)) {
+        if (!strchr(line, '\n') && !feof(f)) {  /* longer than the buffer: skip all of it, a split would parse
+                                                   the tail as a second, garbage entry */
+            int ch;
+            while ((ch = fgetc(f)) != EOF && ch != '\n') {}
+            vlog("registry: skipped an overlong line\n");
+            continue;
+        }
         RegVal* v = &g_reg[g_nreg];
         char* t1 = strchr(line, '\t');
         char* t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
@@ -97,6 +105,7 @@ static void reg_defaults(void) {
         if (v) v->type = 4, v->size = 4, memset(v->data, 0, 4), v->data[0] = (uint8_t)n;
     }
     /* sdmc:/switch/usm/resolution.txt ("1280x720"): the 3D resolution, over whatever the Options menu saved (read at start) */
+    file_recover(USM_DIR "resolution.txt");
     FILE* rf = fopen(USM_DIR "resolution.txt", "r");
     if (!rf) rf = fopen("romfs:/resolution.txt", "r");
     unsigned rw, rh;
@@ -181,17 +190,24 @@ static void reg_defaults(void) {
         g_reg_dirty = 1;
     }
 }
-static void reg_save(void) {
-    FILE* f = fopen(REG_FILE, "w");
-    if (!f) return;
-    g_reg_dirty = 0;
+/* 1 when registry.txt was written. On failure the table stays dirty, so the next flush tries again */
+static int reg_save(void) {
+    char tmp[64];
+    FILE* f = file_begin(REG_FILE, tmp, sizeof tmp);
+    static int told;
+    if (!f) {
+        if (!told) told = 1, vlog("registry: cannot open %s for writing: settings are not being saved\n", tmp);
+        return 0;
+    }
     for (int i = 0; i < g_nreg; i++) {
         fprintf(f, "%s\t%u\t", g_reg[i].path, g_reg[i].type);
         for (uint32_t k = 0; k < g_reg[i].size; k++) fprintf(f, "%02x", g_reg[i].data[k]);
         fputc('\n', f);
     }
-    fclose(f);
+    if (!file_commit(f, tmp, REG_FILE)) return 0;
+    g_reg_dirty = 0;
     fsdevCommitDevice("save");
+    return 1;
 }
 /* the full path of key h plus sub ("" for none) */
 static int reg_path(uint32_t h, uint32_t sub, char* out) {
@@ -275,8 +291,9 @@ static void RegSetValueExA_(Ctx* c) {  /* (key, name, res, type, data, size) */
             /* the in-game Options choose a resolution too: resolution.txt, which wins at start, follows it */
             unsigned rw, rh;
             if (strstr(p, "Settings\\Resolution") && sscanf((const char*)v->data, "%ux%u", &rw, &rh) == 2 && rw >= 160 && rw <= 1920 && rh >= 90 && rh <= 1080) {
-                FILE* rf = fopen(USM_DIR "resolution.txt", "w");
-                if (rf) fprintf(rf, "%ux%u", rw, rh), fclose(rf);
+                char tmp[64];
+                FILE* rf = file_begin(USM_DIR "resolution.txt", tmp, sizeof tmp);
+                if (rf) fprintf(rf, "%ux%u", rw, rh), file_commit(rf, tmp, USM_DIR "resolution.txt");
             }
             vlog("registry: %s = type %u, %u bytes\n", p, v->type, v->size);
             r = 0;

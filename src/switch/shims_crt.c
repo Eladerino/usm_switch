@@ -55,9 +55,12 @@ static void __getmainargs(Ctx* c) {
     c->eax = 0;
 }
 
+void reg_flush(void);
 static void exit_(Ctx* c) {
     vlog("exit(%d) called: exiting cleanly to Horizon OS\n", (int)ARG(0));
     crt_run_onexit();
+    reg_flush();  /* as main()'s return path: registry changes since the last Present are not lost */
+    fsdevCommitDevice("save");
     options_menu_cleanup();
     svcExitProcess();
 }
@@ -280,7 +283,7 @@ static void fatal_(Ctx* c, const char* what) {
 static void _purecall_(Ctx* c) { fatal_(c, "pure virtual function call"); }
 static void _CxxThrowException_(Ctx* c) { fatal_(c, "C++ exception thrown (never seen on the PC)"); }
 static void terminate_(Ctx* c) { fatal_(c, "std::terminate"); }
-static void _amsg_exit_(Ctx* c) { vlog("_amsg_exit(%d)\n", (int)ARG(0)); options_menu_cleanup(); svcExitProcess(); }
+static void _amsg_exit_(Ctx* c) { vlog("_amsg_exit(%d)\n", (int)ARG(0)); reg_flush(); fsdevCommitDevice("save"); options_menu_cleanup(); svcExitProcess(); }
 static void __security_error_handler_(Ctx* c) { fatal_(c, "/GS buffer overrun check failed (a shim popped the wrong stack size?)"); }
 
 /* sscanf for the game: results go to guest pointers. %d %i %u %x %o %c %s %[..] %f %e %g %n, with *, width, h/l. */
