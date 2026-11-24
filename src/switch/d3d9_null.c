@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 
 #include "d3d9.h"
+#include "options_menu.h"  /* options_get_density (density_cap) */
 
 static uint32_t vt_d3d, vt_dev, vt_tex, vt_cube, vt_surf, vt_vb, vt_ib, vt_vs, vt_ps, vt_decl, vt_query, vt_sb, vt_swap;
 
@@ -377,21 +378,23 @@ static void dev_GetAvailableTextureMem(Ctx* c) { c->eax = 128u << 20; }
 static void dev_GetDisplayMode(Ctx* c) { uint32_t m[4] = {W, HGT, 60, FMT_X8R8G8B8}; memcpy(H(ARG(2)), m, 16); c->eax = 0; }
 /* Vita speed: the script commands set_pedestrian_density / set_traffic_density / set_parking_density store 0..1 floats
    (FUN_006c2e10, 6bcf30, 6bcf40) that the spawners read; capping them means fewer people and cars to simulate and draw.
-   Checked once a frame: the scripts only set them now and then. The cap: ux0:data/usm/density.txt (0..1, default
-   0.15; 1 = as the game sets them). */
+   Checked once a frame: the scripts only set them now and then. The cap (0..1; 1 = as the game sets them) is the
+   overlay's Pedestrian & Traffic row, read live (default 0.15). A density.txt in USM_DIR still overrides it, read
+   once, for testing. Lowering applies on the next frame; raising only shows once the scripts set the floats again
+   (a new area), since the cap clamps down and never pushes a value up. */
 float density_cap(void) {  /* also native.c f_6c2e10 */
-    static float cap = -1;
-    if (cap < 0) {
-        cap = 0.15f;
+    static float file_cap = -2;  /* -2 unread, -1 no override */
+    if (file_cap < -1.5f) {
+        file_cap = -1;
         FILE* f = fopen(USM_DIR "density.txt", "r");
         if (f) {
-            if (fscanf(f, "%f", &cap) != 1 || cap < 0) cap = 0.15f;
+            if (fscanf(f, "%f", &file_cap) != 1 || file_cap < 0) file_cap = -1;
             fclose(f);
         }
-        if (getenv("VPC_DENSITY")) cap = (float)atof(getenv("VPC_DENSITY"));  /* vpc tests */
-        vlog("density cap %.2f (density.txt)\n", cap);
+        if (getenv("VPC_DENSITY")) file_cap = (float)atof(getenv("VPC_DENSITY"));  /* vpc tests */
+        if (file_cap >= 0) vlog("density cap %.2f from density.txt (overrides the overlay row)\n", file_cap);
     }
-    return cap;
+    return file_cap >= 0 ? file_cap : options_get_density();
 }
 static void cap_density(void) {
     static const uint32_t at[] = {0x937ff0u, 0x937ff8u, 0x937ffcu};  /* pedestrians, traffic, parked cars */

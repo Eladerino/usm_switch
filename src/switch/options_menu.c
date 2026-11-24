@@ -77,7 +77,9 @@ static MenuRow s_perf_rows[] = {
     {"FPS Counter", 0, 2, {"Hidden", "Visible"}, "On-screen frame rate overlay"},
     {"GPU Performance Profile", 0, 3, {"Stock (307 MHz)", "Boost (384 MHz)", "High (460 MHz)"}, "Official Nintendo GPU clock profile"},
     {"CPU Overclock", 0, 4, {"Stock (1020 MHz)", "Boost (1224 MHz)", "High (1581 MHz)", "Max (1785 MHz)"}, "CPU clock speed (clkrst)"},
-    {"Pedestrian & Traffic", 2, 5, {"None", "Very Low", "Medium (Default)", "High", "Full (PC)"}, "City traffic and pedestrians density"}
+    /* Drives density_cap() (d3d9_null.c). Default = 0.15, the crowd level the port has always run at (Brandon's call,
+       2026-11-24). Saved as density2=: the old density= index belonged to a dead row with different steps. */
+    {"Pedestrian & Traffic", 1, 5, {"None", "Low (Default)", "Medium", "High", "Full (PC)"}, "How many people and cars the city spawns - higher costs frame rate, new areas fill in first"}
 };
 
 static MenuRow s_qol_rows[] = {
@@ -301,9 +303,9 @@ void options_menu_toggle(void) {
 }
 
 float options_get_density(void) {
-    static const float d[] = {0.0f, 0.2f, 0.5f, 0.8f, 1.0f};
+    static const float d[] = {0.0f, 0.15f, 0.35f, 0.6f, 1.0f};
     int idx = s_perf_rows[6].cur;
-    if (idx < 0 || idx >= 5) idx = 2;
+    if (idx < 0 || idx >= 5) idx = 1;
     return d[idx];
 }
 
@@ -440,7 +442,7 @@ static void reset_defaults(void) {
     s_perf_rows[3].cur = 0; /* Hidden */
     s_perf_rows[4].cur = 0; /* Stock (307 MHz) */
     s_perf_rows[5].cur = 0; /* Stock (1020 MHz) */
-    s_perf_rows[6].cur = 2; /* Medium (Default) */
+    s_perf_rows[6].cur = 1; /* Low (Default): 0.15, today's level */
 
     s_qol_rows[0].cur = 0; /* Off */
     s_qol_rows[1].cur = 0; /* Off */
@@ -478,7 +480,7 @@ static int save_settings(void) {
             s_graphics_rows[4].cur, s_graphics_rows[5].cur);
     fprintf(f, "[controls]\nsens=%d\nswap_ab=%d\n\n",
             s_controls_rows[0].cur, s_controls_rows[1].cur);
-    fprintf(f, "[performance]\nfps_cap=%d\nframe_gen=%d\nvsync=%d\nshow_fps=%d\ngpu_profile=%d\ncpu_clock=%d\ndensity=%d\n\n",
+    fprintf(f, "[performance]\nfps_cap=%d\nframe_gen=%d\nvsync=%d\nshow_fps=%d\ngpu_profile=%d\ncpu_clock=%d\ndensity2=%d\n\n",
             s_perf_rows[0].cur, s_perf_rows[1].cur, s_perf_rows[2].cur, s_perf_rows[3].cur, s_perf_rows[4].cur, s_perf_rows[5].cur, s_perf_rows[6].cur);
     fprintf(f, "[qol]\nskip_intro=%d\nfast_map=%d\n\n",
             s_qol_rows[0].cur, s_qol_rows[1].cur);
@@ -526,7 +528,7 @@ static void load_settings(void) {
             if (v >= 0 && v < s_perf_rows[4].num_opts) s_perf_rows[4].cur = v;
         } else if (sscanf(line, "cpu_clock=%d", &v) == 1) {
             if (v >= 0 && v < s_perf_rows[5].num_opts) s_perf_rows[5].cur = v;
-        } else if (sscanf(line, "density=%d", &v) == 1) {
+        } else if (sscanf(line, "density2=%d", &v) == 1) {
             if (v >= 0 && v < s_perf_rows[6].num_opts) s_perf_rows[6].cur = v;
         } else if (sscanf(line, "skip_intro=%d", &v) == 1) {
             if (v >= 0 && v < s_qol_rows[0].num_opts) s_qol_rows[0].cur = v;
