@@ -10,6 +10,10 @@
 #include "usm_switch.h"
 #include "switch_util.h"
 
+/* Set by main(): 1 when running as an NRO (see switch_util.h). Defaults to 0
+   (NSP: saves stay in save:/). */
+int g_save_on_sdmc = 0;
+
 #define CASE_CACHE_SIZE 256
 typedef struct {
     char orig[256];
@@ -179,7 +183,12 @@ void map_path(const char* game, char* out, unsigned n) {
     p[k] = 0;
 
     if (!strncmp(p, "save:/", 6) || !strncmp(p, "romfs:/", 7)) {
-        snprintf(out, n, "%s", p);
+        if (g_save_on_sdmc && !strncmp(p, "save:/", 6)) {
+            /* Already-absolute save path, re-rooted at the SD save dir. */
+            snprintf(out, n, "sdmc:/switch/usm/save/%s", p + 6);
+        } else {
+            snprintf(out, n, "%s", p);
+        }
         if (!strncmp(out, "romfs:/", 7)) resolve_romfs_case(out);
         return;
     }
@@ -198,20 +207,23 @@ void map_path(const char* game, char* out, unsigned n) {
     if (*s == '\0') {
         snprintf(out, n, "save:/");
     } else if (!strncasecmp(s, "save", 4)) {
-        /* User saves stay in emuNAND save:/ */
+        /* User saves: under the NSP they stay in emuNAND save:/; under the NRO they
+           root at sdmc:/switch/usm/save, because the save:/ mounted above is the wrong
+           (empty) partition there and the real saves already sit on the SD card. */
+        const char* root = g_save_on_sdmc ? "sdmc:/switch/usm/save" : "save:";
         if (!strncasecmp(s, "save/", 5)) {
             const char* sub = s + 5;
             char cand[512];
-            snprintf(cand, sizeof cand, "save:/%s", sub);
+            snprintf(cand, sizeof cand, "%s/%s", root, sub);
             struct stat st;
             if (stat(cand, &st) == 0) {
                 snprintf(out, n, "%s", cand);
             } else {
-                /* Check if only the filename (e.g. Save0) exists at save:/Save0 */
+                /* Check if only the filename (e.g. Save0) exists flat under the root */
                 const char* slash = strrchr(sub, '/');
                 const char* fname = slash ? slash + 1 : sub;
                 char flat[512];
-                snprintf(flat, sizeof flat, "save:/%s", fname);
+                snprintf(flat, sizeof flat, "%s/%s", root, fname);
                 if (stat(flat, &st) == 0) {
                     snprintf(out, n, "%s", flat);
                 } else {
@@ -220,7 +232,7 @@ void map_path(const char* game, char* out, unsigned n) {
                 }
             }
         } else {
-            snprintf(out, n, "save:/");
+            snprintf(out, n, "%s/", root);
         }
     } else if (!strcasecmp(s, "settings.ini") || !strcasecmp(s, "resolution.txt") || !strcasecmp(s, "registry.txt")) {
         char cand[512];

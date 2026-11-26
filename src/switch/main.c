@@ -14,6 +14,7 @@
 
 #include "usm_switch.h"
 #include "options_menu.h"
+#include "switch_util.h"
 
 #define IMAGE_SIZE 0x5ea060u
 
@@ -195,9 +196,11 @@ int main(int argc, char* argv[]) {
         rc = fsdevMountSaveData("save", app_id, uid);
         vlog("save: no save data, created it (%08x), mount %08x\n", (unsigned)crc, (unsigned)rc);
     }
-    /* Still unmounted: USM_DIR stays "save:/" (the runtime switch is handoff 4.1, undecided), so settings, registry
-       and game saves cannot be written this session. Said in the log, and the overlay's Save row reports the
-       failure instead of claiming success. */
+    /* Still unmounted: settings and registry (USM_DIR "save:/") cannot be written this
+       session, said in the log; the overlay's Save row reports the failure instead of
+       claiming success. Game saves are unaffected: under the NRO they root at
+       sdmc:/switch/usm/save (title-ID switch below), and map_path() already falls back
+       to sdmc when save:/ is unmounted. */
     if (R_FAILED(rc)) vlog("save: NO save partition (%08x): settings and saves will not be kept this session\n", (unsigned)rc);
 
     if (R_SUCCEEDED(rc)) {
@@ -208,6 +211,38 @@ int main(int argc, char* argv[]) {
         mkdir("save:/shadercache", 0777);
     } else {
         /* Running as Homebrew NRO without save partition: use sdmc save directory */
+        mkdir("sdmc:/switch/usm", 0777);
+        mkdir("sdmc:/switch/usm/save", 0777);
+        mkdir("sdmc:/switch/usm/save/Activision", 0777);
+        mkdir("sdmc:/switch/usm/save/Activision/Ultimate Spider-Man", 0777);
+        mkdir("sdmc:/switch/usm/save/Activision/Ultimate Spider-Man/Save", 0777);
+        mkdir("sdmc:/switch/usm/save/Activision/Ultimate Spider-Man/Screenshot", 0777);
+        mkdir("sdmc:/switch/usm/save/shadercache", 0777);
+    }
+
+    /* Runtime NRO-vs-NSP save switch (handoff 4.1, title-ID rule): the save mount above
+       succeeds under the NRO too — it mounts the NSP title's save data, or the forwarder's
+       own empty partition — so the mount result cannot tell us which build this is, and
+       the sdmc fallback in map_path() never fires. Ask the process itself what title it
+       is instead: pminfoGetProgramId on our own pid. NSP title 0x01c483a5b2b53000 keeps
+       save:/; anything else (forwarder, hbmenu title-override) roots game saves at
+       sdmc:/switch/usm/save, where the real saves already are. Settings/registry stay on
+       save:/ via USM_DIR, exactly as today. If the query fails, keep save:/. */
+    u64 pid = 0, prog = 0;
+    int have_title = 0;
+    if (R_SUCCEEDED(svcGetProcessId(&pid, CUR_PROCESS_HANDLE)) &&
+        R_SUCCEEDED(pminfoInitialize())) {
+        have_title = R_SUCCEEDED(pminfoGetProgramId(&prog, pid));
+        pminfoExit();
+    }
+    if (have_title) {
+        if (prog != 0 && prog != 0x01c483a5b2b53000ULL) g_save_on_sdmc = 1;
+        vlog("title id %016llx, game saves on %s\n", (unsigned long long)prog,
+             g_save_on_sdmc ? "sdmc:/switch/usm/save" : "save:/");
+    } else {
+        vlog("title id unreadable, game saves stay on save:/\n");
+    }
+    if (g_save_on_sdmc) {
         mkdir("sdmc:/switch/usm", 0777);
         mkdir("sdmc:/switch/usm/save", 0777);
         mkdir("sdmc:/switch/usm/save/Activision", 0777);
