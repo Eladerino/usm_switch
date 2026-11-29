@@ -122,6 +122,10 @@ void input_poll(void) {
     /* Menu escape (Plus button) */
     KEY(K_ESC, g_buttons & HidNpadButton_Plus);
 
+    /* Menu confirm (the Jump button, Swap-aware) also presents as ENTER,
+       so keyboard-driven dialogs (e.g. the quit YES/NO) can be confirmed. */
+    KEY(K_RETURN, g_buttons & (options_get_swap_ab() ? HidNpadButton_A : HidNpadButton_B));
+
     /* In-game map fallback (Left Stick click) */
     KEY(K_M, g_buttons & HidNpadButton_StickL);
 #undef KEY
