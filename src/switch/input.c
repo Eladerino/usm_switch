@@ -22,6 +22,7 @@ enum {
     K_W      = 17,
     K_E      = 18,
     K_R      = 19,
+    K_Y      = 21,
     K_RETURN = 28,
     K_LCTRL  = 29,
     K_A      = 30,
@@ -125,6 +126,7 @@ void input_poll(void) {
     /* Menu confirm (the Jump button, Swap-aware) also presents as ENTER,
        so keyboard-driven dialogs (e.g. the quit YES/NO) can be confirmed. */
     KEY(K_RETURN, g_buttons & (options_get_swap_ab() ? HidNpadButton_A : HidNpadButton_B));
+    KEY(K_Y, g_buttons & (options_get_swap_ab() ? HidNpadButton_A : HidNpadButton_B));
 
     /* In-game map fallback (Left Stick click) */
     KEY(K_M, g_buttons & HidNpadButton_StickL);
