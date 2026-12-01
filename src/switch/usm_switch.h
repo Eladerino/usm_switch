@@ -40,6 +40,7 @@ void vlog(const char* fmt, ...);
 void vcrash(const char* fmt, ...);
 int log_on(void);
 void log_flush(void);
+void reg_flush(void);
 void* guest_alloc(uint32_t n);
 /* util.c: crash-safe whole-file writes. f = file_begin(path, tmp, sizeof tmp); fprintf(f, ...);
    ok = file_commit(f, tmp, path). Readers call file_recover(path) before fopen. */

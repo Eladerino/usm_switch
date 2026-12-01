@@ -626,10 +626,7 @@ static void GetProcAddress_(Ctx* c) {
 static void OutputDebugStringA_(Ctx* c) { vlog("[debug] %s", S(0)); }
 static void ExitProcess_(Ctx* c) {
     vlog("ExitProcess(%d) called: exiting NRO cleanly to Horizon OS\n", (int)ARG(0));
-    void reg_flush(void);
-    reg_flush();
-    options_menu_cleanup();
-    svcExitProcess();
+    usm_exit_cleanly();
 }
 
 /* ---- memory ---- */
@@ -800,10 +797,7 @@ static void ExitThread_(Ctx* c) {
     jmp_buf* out = pthread_getspecific(g_exit_key);
     if (!out) {
         vlog("ExitThread on the main thread: exiting cleanly to Horizon OS\n");
-        void reg_flush(void);
-        reg_flush();
-        options_menu_cleanup();
-        svcExitProcess();
+        usm_exit_cleanly();
     }
     longjmp(*out, 1);
 }

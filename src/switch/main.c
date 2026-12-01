@@ -287,6 +287,5 @@ int main(int argc, char* argv[]) {
     fsdevUnmountDevice("save");
     options_menu_cleanup();
     romfsExit();
-    svcExitProcess();
     return 0;
 }

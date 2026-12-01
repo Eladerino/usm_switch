@@ -19,10 +19,7 @@ static void DefWindowProcA_(Ctx* c) {
     uint32_t msg = ARG(1);
     if (msg == 0x0010) { /* WM_CLOSE */
         vlog("DefWindowProcA(WM_CLOSE): exiting cleanly to Horizon OS\n");
-        void reg_flush(void);
-        reg_flush();
-        options_menu_cleanup();
-        svcExitProcess();
+        usm_exit_cleanly();
     }
     c->eax = 0;
 }
@@ -30,10 +27,7 @@ static void SendMessageA_(Ctx* c) {
     uint32_t msg = ARG(1);
     if (msg == 0x0010 || msg == 0x0002 || msg == 0x0012) { /* WM_CLOSE, WM_DESTROY, WM_QUIT */
         vlog("SendMessageA(msg=%04x): exiting cleanly to Horizon OS\n", msg);
-        void reg_flush(void);
-        reg_flush();
-        options_menu_cleanup();
-        svcExitProcess();
+        usm_exit_cleanly();
     }
     c->eax = 0;
 }
@@ -72,17 +66,11 @@ static void PtInRect_(Ctx* c) {  /* (rect*, POINT by value: x, y) */
 static void Hwnd_(Ctx* c) { c->eax = HWND_MAIN; }
 static void DestroyWindow_(Ctx* c) {
     vlog("DestroyWindow called: exiting cleanly to Horizon OS\n");
-    void reg_flush(void);
-    reg_flush();
-    options_menu_cleanup();
-    svcExitProcess();
+    usm_exit_cleanly();
 }
 static void PostQuitMessage_(Ctx* c) {
     vlog("PostQuitMessage(%d) called: exiting NRO cleanly to Horizon OS\n", (int)ARG(0));
-    void reg_flush(void);
-    reg_flush();
-    options_menu_cleanup();
-    svcExitProcess();
+    usm_exit_cleanly();
 }
 
 const ShimDef shims_user32[] = {

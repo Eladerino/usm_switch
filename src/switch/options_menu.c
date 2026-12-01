@@ -360,7 +360,34 @@ void options_menu_cleanup(void) {
         s_apm_inited = false;
         vlog("options: GPU profile restored to stock (307 MHz)\n");
     }
-    log_flush();  /* every clean exit path passes through here before svcExitProcess, which skips stdio's atexit flush */
+    log_flush();  /* usm_exit_cleanly() calls exit(0), whose atexit flush runs after this; flush here so the log is complete even if exit hangs */
+}
+
+/* Clean exit for every quit path (F2): USM-side cleanup first, then libc
+   exit(0) so libnx __appExit runs (appletExit, service teardown, loader
+   return). Killing the process directly skips all of that, and Horizon flags the
+   exit with the "software closed due to an error" screen even though the
+   game itself logged a clean exit. */
+__attribute__((noreturn)) void usm_exit_cleanly(void) {
+    /* One caller only, first one wins: if two threads see the quit flag at
+       once (Present and watchdog), the second must wait, not run exit() twice. */
+    static volatile int g_exiting = 0;
+    if (__atomic_exchange_n(&g_exiting, 1, __ATOMIC_ACQ_REL)) {
+        for (;;) svcSleepThread(1000000000ull);
+    }
+
+    /* USM-side cleanup first: __appExit (inside exit()) unmounts the
+       filesystems, so anything not flushed/committed before exit(0) is lost. */
+    reg_flush();
+    fsdevCommitDevice("save");
+    vlog("usm_exit_cleanly: registry flushed, save committed -> exit(0)\n");
+    options_menu_cleanup();  /* clocks to stock, log_flush() last */
+
+    /* libc exit: atexit handlers, C++ destructors, then __libnx_exit ->
+       __appExit (fsdevUnmountAll, fsExit, timeExit, hidExit, appletExit,
+       smExit) -> __nx_exit -> loader/HOME. This is the call every previous
+       exit path skipped by killing the process directly. */
+    exit(0);
 }
 
 float options_get_view_distance(void) {
@@ -679,8 +706,7 @@ void options_menu_update(uint64_t kDown, uint64_t kHeld, int32_t lx, int32_t ly)
             set_status("All settings reset - restart the game for guest settings to take effect", 4000);
         } else {
             vlog("options_menu: Quit Game confirmed by user -> exiting to Horizon OS\n");
-            options_menu_cleanup();
-            svcExitProcess();
+            usm_exit_cleanly();
         }
     } else if (g_tab == TAB_DEBUG && midx == 2) {
         /* Test prompts: one-shot sample line with live Switch button names. */

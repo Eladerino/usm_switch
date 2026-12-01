@@ -364,9 +364,7 @@ void fo_5e99d0(Ctx* c);
 
 static void quit_now(void) {
     vlog("quit_now: flushing registry and exiting cleanly to Horizon OS\n");
-    reg_flush();
-    options_menu_cleanup();
-    svcExitProcess();
+    usm_exit_cleanly();
 }
 
 void f_5e99d0(Ctx* c) {

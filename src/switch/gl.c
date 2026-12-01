@@ -559,8 +559,7 @@ static void present_(void) {
     /* Clean quit check: if in-game quit flag is set, cleanly exit immediately */
     if (rc_guest && LD8(0x95c178) != 0) {
         vlog("present_: in-game quit flag set (0x95c178=1) -> exiting cleanly to Horizon OS\n");
-        options_menu_cleanup();
-        svcExitProcess();
+        usm_exit_cleanly();
     }
 
     uint64_t t = armTicksToNs(armGetSystemTick()) / 1000ull;
@@ -1671,15 +1670,13 @@ static void* watchdog(void* arg) {
         /* Check if in-game quit flag was set by game menu */
         if (rc_guest && LD8(0x95c178) != 0) {
             vlog("watchdog: detected in-game quit flag set (0x95c178=1) -> exiting cleanly to Horizon OS\n");
-            options_menu_cleanup();
-            svcExitProcess();
+            usm_exit_cleanly();
         }
         if (g_presents != last) { last = g_presents, quiet = 0; continue; }
         if (++quiet >= 3) {
             if (rc_guest && LD8(0x95c178) != 0) {
                 vlog("watchdog: quit detected with stalled render -> exiting cleanly to Horizon OS\n");
-                options_menu_cleanup();
-                svcExitProcess();
+                usm_exit_cleanly();
             }
             if (quiet == 4 || quiet % 10 == 0)
                 vlog("gl: no Present for %u s: %u frames, %u buffers handed over, game thread %s, render thread on command %d\n",
