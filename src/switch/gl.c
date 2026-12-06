@@ -748,11 +748,14 @@ static void dxt1_decode(const uint8_t* p, uint32_t w, uint32_t h, uint8_t* out) 
 }
 static int g_texmax = -1;
 static void texmax_load(void);
+static uint32_t base_of(const Res* r);
 uint64_t g_tex_live;  /* bytes of texture levels held by GL (the report) */
-/* World textures (DXT1 with levels) go up as they are, one level the size cap picks: the GPU reads DXT1, no decoding on this
-   thread. shortcut: no mip chain, because vitaGL's compressed level > 0 path crashes on the Vita in sceClibMspaceRealloc (v1.2
-   dumps, gpu_alloc_compressed_texture); a chain needs our own allocation and swizzle, if far textures shimmer too much.
-   ux0:data/usm/dxt_native.txt: 1 = the cap's level, 2 = one smaller (default), 3 = two smaller, 0 = the old decoded 16-bit ones */
+/* World textures (DXT1 with levels) go up as they are, from the level the size cap picks, with the game's own
+   smaller levels after it as the mip chain: the GPU reads DXT1, no decoding on this thread. (The Vita shortcut
+   of uploading one level with no chain does not apply here: vitaGL's compressed level > 0 path crashes on the
+   Vita in sceClibMspaceRealloc, Mesa takes the levels as they come.)
+   ux0:data/usm/dxt_native.txt: 0 = the old decoded 16-bit ones, 1 or more = native (default). Values 2 and 3
+   used to skip extra levels on top of the cap; the cap alone decides now (texture_max.txt is the size knob). */
 static int dxt_skip(void) {
     static int v = -1;
     if (v < 0) {
@@ -806,15 +809,22 @@ static void upload_(Res* r, uint32_t level, const uint8_t* p) {  /* a level, cop
     if (!r->gl) glGenTextures(1, &r->gl);
     glBindTexture(GL_TEXTURE_2D, r->gl);
     memset(r->tp, 0, sizeof r->tp);  /* new storage: its sampler parameters are set again */
-    g_tex_live -= r->gl_bytes, r->gl_bytes = pitch_of(f, w) * rows_of(f, h), g_tex_live += r->gl_bytes;
-    int mips = r->levels > 1;
-    if (is_dxt(f) && !(r->usage & 0x601) && r->levels > 1 && !dxt_mips(r) && upload_dxt_small(f, p, w, h))
-        mips = 0;  /* vitaGL's glGenerateMipmap garbles RGBA5551 on the Vita (rainbow noise past the first mip) */
-    else if (is_dxt(f)) {
+    uint32_t level_bytes = pitch_of(f, w) * rows_of(f, h);
+    if (level <= base_of(r)) g_tex_live -= r->gl_bytes, r->gl_bytes = level_bytes;  /* the base level: the chain's accounting restarts */
+    else r->gl_bytes += level_bytes;  /* a mip level on top of the base */
+    g_tex_live += level_bytes;
+    int mips = r->levels > 1, dxt_chain = 0;
+    if (is_dxt(f) && !(r->usage & 0x601) && r->levels > 1 && !dxt_mips(r) && upload_dxt_small(f, p, w, h)) {
+        /* the decoded texture generates its chain below: the RGBA5551 garbling past the first mip was vitaGL's, not Mesa's */
+    } else if (is_dxt(f)) {
         GLenum gf = f == FMT_DXT1 ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
                   : f <= 0x33545844u ? GL_COMPRESSED_RGBA_S3TC_DXT3_EXT : GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
-        glCompressedTexImage2D(GL_TEXTURE_2D, 0, gf, w, h, 0, pitch_of(f, w) * rows_of(f, h), p);
-        mips = 0;
+        uint32_t base = base_of(r), gl_level = level >= base ? level - base : 0;  /* the capped base is GL level 0, the game's own levels follow */
+        glCompressedTexImage2D(GL_TEXTURE_2D, gl_level, gf, w, h, 0, pitch_of(f, w) * rows_of(f, h), p);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)gl_level);  /* the defined chain is exactly the levels uploaded so far: never incomplete */
+        if (gl_level == 0) r->uploaded = 1;  /* the base (or the full-size fallback): the chain restarts here */
+        else if (r->uploaded & 1) r->uploaded |= 2;  /* a level past the base landed: mip filtering may begin */
+        mips = 0, dxt_chain = 1;
     } else
         switch (f) {
         case 21: case 22: {  /* A8R8G8B8, X8R8G8B8: BGRA bytes */
@@ -864,7 +874,7 @@ static void upload_(Res* r, uint32_t level, const uint8_t* p) {  /* a level, cop
             return;
         }
     if (mips) glGenerateMipmap(GL_TEXTURE_2D);
-    r->uploaded = 1 | (mips ? 2 : 0);
+    if (!dxt_chain) r->uploaded = 1 | (mips ? 2 : 0);  /* the native DXT branch sets uploaded itself, per level */
 }
 
 static GLenum wrap(uint32_t a) { return a == 2 || a == 5 ? GL_MIRRORED_REPEAT : a == 3 || a == 4 ? GL_CLAMP_TO_EDGE : GL_REPEAT; }
@@ -1875,27 +1885,24 @@ void gl_clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, fl
     memcpy(&q[3], &z, 4);
     if (nr) memcpy(q + 6, H(rects), 16 * nr);
 }
-/* Texture size cap (PS2-like; ux0:data/usm/texture_max.txt, default 256, 0 = full size): a texture the game gives
+/* Texture size cap (PS2-like; ux0:data/usm/texture_max.txt, default 512, 0 = full size): a texture the game gives
    smaller levels for (world textures; not single-level UI art, fonts, render targets or dynamic ones) goes up from
-   the first level that fits, and that level becomes GL level 0. 4-16x less texture memory and GPU bandwidth for big
-   ones. DXT textures also go through upload_dxt_small. */
+   the first level that fits, that level becomes GL level 0, and the levels after it follow as its mip chain. */
 static void texmax_load(void) {
     if (g_texmax >= 0) return;
-    g_texmax = 256;
+    g_texmax = 512;
     FILE* f = fopen(USM_DIR "texture_max.txt", "r");
     if (f) {
-        if (fscanf(f, "%d", &g_texmax) != 1) g_texmax = 256;
+        if (fscanf(f, "%d", &g_texmax) != 1) g_texmax = 512;
         fclose(f);
     }
-    vlog("gl: textures capped at %d, DXT ones at half that (texture_max.txt; 0 = full size)\n", g_texmax);
+    vlog("gl: textures capped at %d (texture_max.txt; 0 = full size)\n", g_texmax);
 }
 static uint32_t base_of(const Res* r) {
     texmax_load();
     if (!g_texmax || r->cube || r->usage & 0x601 || r->levels <= 1) return 0;
     uint32_t b = 0;
     while (b + 1 < r->levels && b < 15 && ((r->w >> b) > (uint32_t)g_texmax || (r->h >> b) > (uint32_t)g_texmax)) b++;
-    if (dxt_mips(r))
-        for (int i = 1; i < dxt_skip() && b + 1 < r->levels && (r->w >> (b + 1)) >= 8 && (r->h >> (b + 1)) >= 8; i++) b++;
     return b;
 }
 static void upload_level(Res* r, uint32_t b) {
@@ -1913,7 +1920,10 @@ static void upload_level(Res* r, uint32_t b) {
 }
 void gl_upload(Res* r, uint32_t level) {
     if (r->cube || level >= 16 || !r->bits[level]) return;
-    if (level == base_of(r)) upload_level(r, level);
+    uint32_t b = base_of(r);
+    if (level == b) upload_level(r, level);
+    else if (level > b && is_dxt(r->fmt) && (r->fmt != FMT_DXT1 || (r->usage & 0x601) || dxt_skip()))
+        upload_level(r, level);  /* a mip level of a native DXT texture: it follows the base into the chain (the decoded DXT1 path keeps its single level) */
 }
 void gl_free(Res* r) { *(Res**)push(C_FREE, sizeof(Res*)) = r; }
 uint32_t gl_mem_free_mb(int ram) {
