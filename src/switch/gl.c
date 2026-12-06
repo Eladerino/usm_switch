@@ -24,6 +24,35 @@
 #define SWITCH_SCREEN_W 1280
 #define SWITCH_SCREEN_H 720
 
+/* EXT_texture_filter_anisotropic is not in this glad build (no symbols for it), so its two enums are
+   defined here and the extension is found by name at init; the entry points used are core GL. */
+#ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+#endif
+#ifndef GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+#endif
+static float g_aniso_max;  /* the driver's anisotropy maximum, 0 or 1 when the extension is absent */
+static int g_aniso_cap = -1;
+static void aniso_load(void) {  /* aniso.txt in USM_DIR, default 4: the port's ceiling on the game's request */
+    if (g_aniso_cap >= 0) return;
+    g_aniso_cap = 4;
+    FILE* f = fopen(USM_DIR "aniso.txt", "r");
+    if (f) {
+        if (fscanf(f, "%d", &g_aniso_cap) != 1) g_aniso_cap = 4;
+        fclose(f);
+    }
+    if (g_aniso_cap < 1) g_aniso_cap = 1;
+}
+static uint32_t aniso_of(uint32_t want) {  /* the game's s[10], or the port default when it never asked */
+    if (g_aniso_max <= 1) return 1;
+    aniso_load();
+    uint32_t v = want > 1 ? want : 4;
+    if (v > (uint32_t)g_aniso_cap) v = (uint32_t)g_aniso_cap;
+    if (v > (uint32_t)g_aniso_max) v = (uint32_t)g_aniso_max;
+    return v ? v : 1;
+}
+
 GLuint g_main_vao = 0;
 void gl_bind_main_vao(void) {
     if (g_main_vao) glBindVertexArray(g_main_vao);
@@ -163,6 +192,18 @@ static void init_(uint32_t bw, uint32_t bh) {
     options_menu_init();
     vlog("gl: Nintendo Switch OpenGL initialized: GL %s, SL %s, Renderer %s\n",
          glGetString(GL_VERSION), glGetString(GL_SHADING_LANGUAGE_VERSION), glGetString(GL_RENDERER));
+    {  /* anisotropy capability: find the extension by name (see the defines above) */
+        GLint n_ext = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &n_ext);
+        for (GLint i = 0; i < n_ext; i++)
+            if (!strcmp((const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i), "GL_EXT_texture_filter_anisotropic")) {
+                glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &g_aniso_max);
+                break;
+            }
+        aniso_load();
+        vlog("gl: anisotropic filtering %s (driver max %.0fx, cap %dx, aniso.txt)\n",
+             g_aniso_max > 1 ? "available" : "unavailable", g_aniso_max, g_aniso_cap);
+    }
     cache_preload();  /* at boot: the shader cache files are read here, not on a program's first use in play */
 
     cg_log = vlog;
@@ -889,11 +930,11 @@ __attribute__((hot)) static void bind_textures(void) {
         if (plain) continue;
         const uint32_t* s = st.ss[i];
         int lin = s[6] >= 2, mip = r->uploaded & 2 ? s[7] : 0;
-        uint32_t tp[4] = {s[5] >= 2 ? GL_LINEAR : GL_NEAREST,
+        uint32_t tp[5] = {s[5] >= 2 ? GL_LINEAR : GL_NEAREST,
                           mip == 0 ? (lin ? GL_LINEAR : GL_NEAREST)
                           : mip == 1 ? (lin ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST)
                                      : (lin ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR),
-                          wrap(s[1]), wrap(s[2])};
+                          wrap(s[1]), wrap(s[2]), aniso_of(s[10])};  /* s[10] is D3DSAMP_MAXANISOTROPY (12 is ELEMENTINDEX) */
         if (g_gc_off || memcmp(r->tp, tp, sizeof tp)) {  /* kept per texture: they belong to it, not to the unit */
             UNIT();
             memcpy(r->tp, tp, sizeof tp);
@@ -901,6 +942,7 @@ __attribute__((hot)) static void bind_textures(void) {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, tp[1]);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, tp[2]);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, tp[3]);
+            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, (float)tp[4]);
         }
 #undef UNIT
     }
