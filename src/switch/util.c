@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <pthread.h>
 
@@ -311,6 +312,28 @@ void pipe_fence_d3d(void) {}
    Now: write <path>.tmp in full, then swap it in. Horizon's rename does not replace an existing file, so the old
    one is removed first; a crash between the two leaves just the complete .tmp, which file_recover promotes on the
    next read. A crash while the .tmp is written leaves the old file as it was. */
+/* Guest file closes used to commit the save partition unconditionally: fsdevCommitDevice("save") ran on
+   every guest fclose / CloseHandle, so streaming a read-only Data/ file cost an fsFsCommit round trip per
+   close, on a filesystem the closed file was usually not even on. Now the guest write paths mark the
+   partition dirty and the close shims commit only when it is. The port's own explicit commit sites
+   (settings save, registry flush, Reset, the exit helper, the main tail) do not consult this flag and keep
+   committing unconditionally, exactly as before. */
+static int g_save_dirty;
+uint32_t g_save_commit_calls, g_close_calls;  /* the frame report's proof counters */
+uint64_t g_save_commit_us;
+void save_mark_dirty(void) { g_save_dirty = 1; }
+void save_commit_if_dirty(void) {
+    g_close_calls++;
+    if (!g_save_dirty) return;
+    g_save_dirty = 0;
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    fsdevCommitDevice("save");
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    g_save_commit_calls++;
+    g_save_commit_us += (uint64_t)(b.tv_sec - a.tv_sec) * 1000000u + (uint64_t)((b.tv_nsec - a.tv_nsec) / 1000);
+}
+
 FILE* file_begin(const char* path, char* tmp, unsigned n) {
     snprintf(tmp, n, "%s.tmp", path);
     return fopen(tmp, "w");

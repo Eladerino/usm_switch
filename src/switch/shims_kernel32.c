@@ -466,6 +466,7 @@ static void GetOverlappedResult_(Ctx* c) {  /* (h, ov, bytes, wait) */
 static void WriteFile_(Ctx* c) {
     Obj* o = h_get(ARG(0));
     int n = o && o->kind == H_FILE ? (int)write(o->fd, H(ARG(1)), ARG(2)) : -1;
+    if (n > 0) save_mark_dirty();
     if (ARG(3)) ST32(ARG(3), n < 0 ? 0 : (uint32_t)n);
     c->eax = n >= 0;
 }
@@ -487,7 +488,7 @@ static void CloseHandle_(Ctx* c) {
     if (o && o->kind == H_FILE) {  /* its queued async requests are aborted, a running one finishes first */
         io_cancel(ARG(0), NULL);
         pthread_mutex_lock(&g_io_busy), close(o->fd), pthread_mutex_unlock(&g_io_busy);
-        fsdevCommitDevice("save");
+        save_commit_if_dirty();
     }
     if (o && o->kind != H_WAIT) o->kind = H_FREE;  /* waitable objects stay: a thread may still signal one */
     c->eax = o != NULL;

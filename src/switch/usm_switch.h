@@ -47,6 +47,12 @@ void* guest_alloc(uint32_t n);
 FILE* file_begin(const char* path, char* tmp, unsigned n);
 int file_commit(FILE* f, const char* tmp, const char* path);
 void file_recover(const char* path);
+/* util.c: guest writes mark the save partition dirty; the guest close shims commit only when it is. */
+void save_mark_dirty(void);
+void save_commit_if_dirty(void);
+/* frame-report counters for the close-commit path (util.c) */
+extern uint32_t g_save_commit_calls, g_close_calls;
+extern uint64_t g_save_commit_us;
 
 extern uint32_t g_game_bytes;
 void* game_mem(void* p);
