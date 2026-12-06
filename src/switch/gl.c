@@ -1687,6 +1687,9 @@ static void* watchdog(void* arg) {
 }
 static void* render_main(void* arg) {
     (void)arg;
+    Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1u << 1);
+    vlog("gl: render thread pinned to core 1 (rc 0x%x), running on core %u\n",
+         rc, (unsigned)svcGetCurrentProcessorNumber());
     for (;;) {
         sem_wait(&g_sem_job);
         uint64_t t = now_us();
@@ -1802,6 +1805,7 @@ void gl_init(uint32_t bw, uint32_t bh) {
     if (!g_render_started) {
         g_render_started = 1;
         g_recorder = (uint64_t)(uintptr_t)pthread_self();
+        vlog("gl: game thread running on core %u\n", (unsigned)svcGetCurrentProcessorNumber());
         sem_init(&g_sem_done, 0, 1);
         sem_init(&g_sem_job, 0, 0);
         pthread_attr_t attr;
