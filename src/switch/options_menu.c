@@ -111,7 +111,10 @@ static MenuRow s_debug_rows[] = {
     {"Test prompts", 0, 1, {"[ Show sample ]"}, "Show one sample prompt line with live Switch button names"},
     /* RUNTIME (model 3..4): read-only, values built live from s_fps. */
     {"FPS", 0, 1, {"-"}, "Presented frames per second, generated frames included (read-only)"},
-    {"Frame time", 0, 1, {"-"}, "Average time between presented frames (read-only)"}
+    {"Frame time", 0, 1, {"-"}, "Average time between presented frames (read-only)"},
+    /* Warp (model 5): session-only action, nothing persisted. The destination
+       is the game's own region list, matched by name at press time (below). */
+    {"Warp to Downtown", 0, 1, {"[ Warp ]"}, "Teleport to the Downtown region, the dense Manhattan core - closes the menu"}
 };
 
 static MenuRow* s_tab_rows[NUM_TABS] = {
@@ -139,6 +142,7 @@ static MenuRow* s_tab_rows[NUM_TABS] = {
 #define HDR_GENERAL  -10
 #define HDR_SESSION  -11
 #define HDR_RUNTIME  -12
+#define HDR_WARP     -13
 
 static const char* header_name(int h) {
     switch (h) {
@@ -154,6 +158,7 @@ static const char* header_name(int h) {
         case HDR_GENERAL:  return "GENERAL";
         case HDR_SESSION:  return "SESSION";
         case HDR_RUNTIME:  return "RUNTIME";
+        case HDR_WARP:     return "WARP";
         default: return "";
     }
 }
@@ -186,6 +191,7 @@ static const int8_t s_system_view[] = {
    hardware (2026-11-24 test, F1: presents stopped, log stopped, no crash file). Back only once the hang is understood. */
 static const int8_t s_debug_view[] = {
     HDR_GENERAL, 1, 2,
+    HDR_WARP, 5,
     HDR_RUNTIME, 3, 4,
 };
 
@@ -636,6 +642,128 @@ static int repeat_axis(uint64_t kDown, uint64_t kHeld, u64 neg, u64 pos,
     return 0;
 }
 
+
+/* ---- Warp to Downtown (Debug tab, session-only) ----
+   The dense Manhattan core cannot be reached by scripted locomotion (the
+   spawn district is a peninsula, roughly 1 km of open water away), so the
+   overlay teleports the hero there through the game's own machinery, the
+   same calls the PC debug menu uses:
+   - The hero entity is the one the game's own "hero" script function
+     (0x67BBA0) resolves: world = [0x95C770] (the world_dynamics_system
+     singleton), player object = [world + 0x230], hero = [player + 0x1C].
+   - Destinations are the game's region list: count at [0x95C920], array
+     base at [0x95C924], each region 0x134 bytes with its name pointer at
+     +0x2C, status byte at +0x50 (bit 0 = locked) and anchor position at
+     +0xA4/+0xA8/+0xAC. The Downtown region is matched by name at press
+     time and unlocked (status &= 0xFE) before the teleport, exactly as
+     the debug menu's warp handler does.
+   - The teleport itself is entity_teleport_abs_po (0x4F3890), a plain
+     caller-cleaned function of three stack arguments: (entity, po, 1).
+     Its own wrapper in the game (0x4F9070) builds the po argument by
+     copying the entity's current po ([entity + 0x14], 16 dwords) and
+     replacing the translation at +0x30..+0x38 with the target; this does
+     the same, so the hero keeps his facing. guest_call runs on the game
+     thread (options_menu_update is called from input polling), which is
+     the context guest calls require.
+   Every region in the list is logged on each attempt, so a flight log
+   shows the real names and anchors even if the match ever fails. */
+#define WARP_TELEPORT_FN  0x004F3890u
+#define WARP_WORLD_PTR    0x0095C770u
+#define WARP_REGION_COUNT 0x0095C920u
+#define WARP_REGION_ARRAY 0x0095C924u
+#define WARP_REGION_SIZE  0x134u
+#define WARP_REGION_NAME  0x2Cu
+#define WARP_REGION_STATUS 0x50u
+#define WARP_REGION_POS   0xA4u
+
+static uint32_t s_warp_po = 0;  /* guest address of the 64-byte po scratch */
+
+static int warp_name_has(const char* name, const char* needle) {
+    /* case-insensitive substring, no locale or _GNU_SOURCE dependency */
+    size_t nl = strlen(needle);
+    for (const char* p = name; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] &&
+               (p[i] >= 'A' && p[i] <= 'Z' ? p[i] + 32 : p[i]) ==
+               (needle[i] >= 'A' && needle[i] <= 'Z' ? needle[i] + 32 : needle[i]))
+            i++;
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+
+static void warp_to_downtown(void) {
+    uint32_t world = LD32(WARP_WORLD_PTR);
+    if (!world) {
+        vlog("warp: world singleton is null, not warping\n");
+        set_status("Warp: world not ready yet", 3000);
+        return;
+    }
+    uint32_t player = LD32(world + 0x230u);
+    uint32_t hero = player ? LD32(player + 0x1Cu) : 0;
+    if (!hero) {
+        vlog("warp: no hero (world+0x230 = %08x)\n", player);
+        set_status("Warp: no hero in the world yet", 3000);
+        return;
+    }
+    uint32_t count = LD32(WARP_REGION_COUNT);
+    uint32_t base = LD32(WARP_REGION_ARRAY);
+    if (!base || !count || count > 512) {
+        vlog("warp: region list not ready (base %08x, count %u)\n", base, count);
+        set_status("Warp: region list not ready", 3000);
+        return;
+    }
+    uint32_t target = 0;
+    char tname[64] = {0};
+    float tx = 0, ty = 0, tz = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t r = base + i * WARP_REGION_SIZE;
+        uint32_t np = LD32(r + WARP_REGION_NAME);
+        char nm[64] = {0};
+        if (np) {
+            for (int k = 0; k < 63; k++) {
+                uint8_t ch = LD8(np + (uint32_t)k);
+                if (!ch) break;
+                nm[k] = (char)ch;
+            }
+        }
+        float x = LDF32(r + WARP_REGION_POS);
+        float y = LDF32(r + WARP_REGION_POS + 4);
+        float z = LDF32(r + WARP_REGION_POS + 8);
+        vlog("warp: region %u '%s' at (%.1f, %.1f, %.1f)\n", i, nm, x, y, z);
+        if (!target && warp_name_has(nm, "downtown")) {
+            target = r;
+            memcpy(tname, nm, sizeof tname);
+            tx = x; ty = y; tz = z;
+        }
+    }
+    if (!target) {
+        vlog("warp: no region named downtown in %u regions\n", count);
+        set_status("Warp: no Downtown region in the list (see log)", 4000);
+        return;
+    }
+    uint32_t po = LD32(hero + 0x14u);
+    if (!po) {
+        vlog("warp: hero %08x has no po object\n", hero);
+        set_status("Warp: hero has no position object", 3000);
+        return;
+    }
+    /* Unlock the region first, as the debug menu does (status bit 0). */
+    ST8(target + WARP_REGION_STATUS, (uint8_t)(LD8(target + WARP_REGION_STATUS) & 0xFEu));
+    if (!s_warp_po) s_warp_po = G(guest_alloc(64));
+    for (int i = 0; i < 16; i++) ST32(s_warp_po + 4u * (uint32_t)i, LD32(po + 4u * (uint32_t)i));
+    STF32(s_warp_po + 0x30u, tx);
+    STF32(s_warp_po + 0x34u, ty);
+    STF32(s_warp_po + 0x38u, tz);
+    {
+        uint32_t args[3] = { hero, s_warp_po, 1 };
+        guest_call(WARP_TELEPORT_FN, 3, args);
+    }
+    vlog("warp: teleported hero %08x to '%s' (%.1f, %.1f, %.1f)\n", hero, tname, tx, ty, tz);
+    set_status("Warped to Downtown", 3000);
+    g_open = 0;  /* land with the menu closed, like the debug menu does */
+}
+
 void options_menu_update(uint64_t kDown, uint64_t kHeld, int32_t lx, int32_t ly) {
     (void)lx;
     (void)ly;
@@ -708,6 +836,8 @@ void options_menu_update(uint64_t kDown, uint64_t kHeld, int32_t lx, int32_t ly)
             vlog("options_menu: Quit Game confirmed by user -> exiting to Horizon OS\n");
             usm_exit_cleanly();
         }
+    } else if (g_tab == TAB_DEBUG && midx == 5) {
+        warp_to_downtown();
     } else if (g_tab == TAB_DEBUG && midx == 2) {
         /* Test prompts: one-shot sample line with live Switch button names. */
         snprintf(s_test_line, sizeof s_test_line,
