@@ -706,8 +706,7 @@ static int repeat_axis(uint64_t kDown, uint64_t kHeld, u64 neg, u64 pos,
      the world grid), not a borough index: the game stores no borough
      in the region struct (region_get_district_variant, 0x5503D0,
      computes it through a name-keyed map lookup, with the dword at
-     +0xC4 as its miss fallback). The +0xC0 value is logged as "cell
-     id" only.
+     +0xC4 as its miss fallback). The +0xC0 value is not used.
    - Target selection is by name rectangle, not by district. Region
      names are two-letter grid codes: the first letter is the
      north-south row, the second the east-west column. The flight
@@ -718,8 +717,7 @@ static int repeat_axis(uint64_t kDown, uint64_t kHeld, u64 neg, u64 pos,
      excluded), the row picks the anchor nearest the set centroid,
      unlocks it (status &= 0xFE, as the debug menu's warp handler does)
      and teleports there. If the rectangle set is empty, it falls back
-     to the ground anchor nearest the census centroid (100, 415), and
-     logs that it did.
+     to the ground anchor nearest the census centroid (100, 415).
    - The teleport itself is entity_teleport_abs_po (0x4F3890), a plain
      caller-cleaned function of three stack arguments: (entity, po, 1).
      Its own wrapper in the game (0x4F9070) builds the po argument by
@@ -731,10 +729,7 @@ static int repeat_axis(uint64_t kDown, uint64_t kHeld, u64 neg, u64 pos,
      input.c says so in its own comment), not the game thread. Whether
      a guest call is safe from that context is the open question in
      USM-WARP-CRASH-DESK.md; the execution context is deliberately not
-     changed here.
-   Every region in the list is logged with its cell id on each
-   attempt, so a flight log shows the whole region grid even if the
-   selection ever fails. */
+     changed here. */
 #define WARP_TELEPORT_FN  0x004F3890u
 #define WARP_WORLD_PTR    0x0095C770u
 #define WARP_ENTITY_TABLE 0x0095A0D0u
@@ -745,7 +740,6 @@ static int repeat_axis(uint64_t kDown, uint64_t kHeld, u64 neg, u64 pos,
 #define WARP_REGION_NAME  0x2Cu
 #define WARP_REGION_STATUS 0x50u
 #define WARP_REGION_POS   0xA4u
-#define WARP_REGION_CELL_ID 0xC0u
 #define WARP_FALLBACK_X   100.0f
 #define WARP_FALLBACK_Z   415.0f
 
@@ -789,21 +783,6 @@ static void warp_read_region(uint32_t r, char* nm, size_t nmcap,
     *z = LDF32(r + WARP_REGION_POS + 8);
 }
 
-/* Diagnostic stage marker (warp crash investigation, USM-WARP-CRASH-DESK.md
-   section 5): format the line the way vcrash does, then flush immediately,
-   so every completed stage is on disk before the next stage runs and the
-   last marker in the log names the stage that died. Diagnostic only: the
-   markers observe the handler; they change none of its behaviour. */
-static void warp_stage(const char* fmt, ...) {
-    char buf[256];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
-    vlog("%s", buf);
-    log_flush();
-}
-
 static void warp_to_downtown(void) {
     uint32_t world = LD32(WARP_WORLD_PTR);
     if (!world) {
@@ -828,8 +807,8 @@ static void warp_to_downtown(void) {
         if (stored == handle) hero = LD32(table + index * 8u);
     }
     if (!hero) {
-        vlog("warp: no hero (world+0x230 = %08x, handle %08x, table %08x, index %u, stored %08x)\n",
-             player, handle, table, index, stored);
+        vlog("warp: no hero (world+0x230 = %08x, handle %08x)\n",
+             player, handle);
         set_status("Warp: no hero in the world yet", 3000);
         return;
     }
@@ -840,16 +819,8 @@ static void warp_to_downtown(void) {
         set_status("Warp: region list not ready", 3000);
         return;
     }
-    warp_stage("warp stage 0: handler entered, world %08x player %08x hero %08x count %u base %08x handle %08x table %08x index %u stored %08x resolved %08x\n",
-               world, player, hero, count, base, handle, table, index, stored, hero);
-    {
-        Ctx* ctx = rc_ctx();
-        warp_stage("warp stage 0: thread %p ctx %p esp %08x\n",
-                   (void*)pthread_self(), (void*)ctx, ctx ? ctx->esp : 0);
-    }
-    /* Pass 1: log every region with its cell id; accumulate the
-       downtown rectangle centroid and the geometric fallback
-       candidate. */
+    /* Pass 1: accumulate the downtown rectangle centroid and the
+       geometric fallback candidate. */
     uint32_t n_downtown = 0;
     double sum_x = 0, sum_z = 0;
     uint32_t fb_target = 0;
@@ -861,8 +832,6 @@ static void warp_to_downtown(void) {
         char nm[64];
         float x, y, z;
         warp_read_region(r, nm, sizeof nm, &x, &y, &z);
-        vlog("warp: region %u '%s' cell id %u at (%.1f, %.1f, %.1f)\n",
-             i, nm, LD32(r + WARP_REGION_CELL_ID), x, y, z);
         if (!warp_is_ground_anchor(nm, y)) continue;
         if (warp_is_downtown_name(nm)) {
             n_downtown++;
@@ -881,12 +850,9 @@ static void warp_to_downtown(void) {
             }
         }
     }
-    warp_stage("warp stage 1: enumeration complete, %u downtown ground regions, fallback candidate %s\n",
-               n_downtown, fb_target ? "exists" : "none");
     uint32_t target = 0;
     char tname[64] = {0};
     float tx = 0, ty = 0, tz = 0;
-    int used_fallback = 0;
     if (n_downtown) {
         /* Pass 2: the rectangle member nearest the set centroid. */
         double cx = sum_x / n_downtown, cz = sum_z / n_downtown;
@@ -909,13 +875,10 @@ static void warp_to_downtown(void) {
                 }
             }
         }
-        vlog("warp: downtown rectangle: %u ground regions, centroid (%.1f, %.1f), target '%s'\n",
-             n_downtown, cx, cz, tname);
     } else if (fb_target) {
         target = fb_target;
         memcpy(tname, fb_name, sizeof tname);
         tx = fb_x; ty = fb_y; tz = fb_z;
-        used_fallback = 1;
         vlog("warp: no downtown rectangle ground regions; geometric fallback target '%s' at (%.1f, %.1f, %.1f)\n",
              tname, tx, ty, tz);
     }
@@ -924,18 +887,14 @@ static void warp_to_downtown(void) {
         set_status("Warp: no Downtown region in the list (see log)", 4000);
         return;
     }
-    warp_stage("warp stage 2: selection complete, path %s, target region %08x '%s' anchor (%.1f, %.1f, %.1f)\n",
-               used_fallback ? "fallback" : "rectangle", target, tname, tx, ty, tz);
     uint32_t po = LD32(hero + 0x14u);
     if (!po) {
         vlog("warp: hero %08x has no po object\n", hero);
         set_status("Warp: hero has no position object", 3000);
         return;
     }
-    warp_stage("warp stage 3: po resolved, po %08x\n", po);
     /* Unlock the region first, as the debug menu does (status bit 0). */
     ST8(target + WARP_REGION_STATUS, (uint8_t)(LD8(target + WARP_REGION_STATUS) & 0xFEu));
-    warp_stage("warp stage 3b: unlock written, region %08x\n", target);
     if (!s_warp_po) s_warp_po = G(guest_alloc(64));
     for (int i = 0; i < 16; i++) ST32(s_warp_po + 4u * (uint32_t)i, LD32(po + 4u * (uint32_t)i));
     STF32(s_warp_po + 0x30u, tx);
@@ -943,14 +902,10 @@ static void warp_to_downtown(void) {
     STF32(s_warp_po + 0x38u, tz);
     {
         uint32_t args[3] = { hero, s_warp_po, 1 };
-        warp_stage("warp stage 4: po copy complete, about to call, scratch po %08x args (%08x, %08x, %u)\n",
-                   s_warp_po, args[0], args[1], args[2]);
-        uint32_t warp_ret = guest_call(WARP_TELEPORT_FN, 3, args);
-        warp_stage("warp stage 5: guest_call returned, eax %08x\n", warp_ret);
+        guest_call(WARP_TELEPORT_FN, 3, args);
     }
-    vlog("warp: teleported hero %08x to '%s' (%.1f, %.1f, %.1f)%s\n",
-         hero, tname, tx, ty, tz,
-         used_fallback ? " (geometric fallback)" : "");
+    vlog("warp: teleported hero %08x to '%s' (%.1f, %.1f, %.1f)\n",
+         hero, tname, tx, ty, tz);
     set_status("Warped to Downtown", 3000);
     g_open = 0;  /* land with the menu closed, like the debug menu does */
 }
