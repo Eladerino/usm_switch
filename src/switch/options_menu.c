@@ -6,6 +6,8 @@
 #include <switch.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
+#include <pthread.h>
 #include <string.h>
 #include "menu_font.h"
 #include "usm_switch.h"
@@ -758,6 +760,21 @@ static void warp_read_region(uint32_t r, char* nm, size_t nmcap,
     *z = LDF32(r + WARP_REGION_POS + 8);
 }
 
+/* Diagnostic stage marker (warp crash investigation, USM-WARP-CRASH-DESK.md
+   section 5): format the line the way vcrash does, then flush immediately,
+   so every completed stage is on disk before the next stage runs and the
+   last marker in the log names the stage that died. Diagnostic only: the
+   markers observe the handler; they change none of its behaviour. */
+static void warp_stage(const char* fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    vlog("%s", buf);
+    log_flush();
+}
+
 static void warp_to_downtown(void) {
     uint32_t world = LD32(WARP_WORLD_PTR);
     if (!world) {
@@ -778,6 +795,13 @@ static void warp_to_downtown(void) {
         vlog("warp: region list not ready (base %08x, count %u)\n", base, count);
         set_status("Warp: region list not ready", 3000);
         return;
+    }
+    warp_stage("warp stage 0: handler entered, world %08x player %08x hero %08x count %u base %08x\n",
+               world, player, hero, count, base);
+    {
+        Ctx* ctx = rc_ctx();
+        warp_stage("warp stage 0: thread %p ctx %p esp %08x\n",
+                   (void*)pthread_self(), (void*)ctx, ctx ? ctx->esp : 0);
     }
     /* Pass 1: log every region with its district; accumulate the
        Downtown centroid and the geometric fallback candidate. */
@@ -815,6 +839,8 @@ static void warp_to_downtown(void) {
             }
         }
     }
+    warp_stage("warp stage 1: enumeration complete, %u downtown ground regions, fallback candidate %s\n",
+               n_downtown, fb_target ? "exists" : "none");
     uint32_t target = 0;
     char tname[64] = {0};
     uint32_t tdistrict = 0;
@@ -860,14 +886,18 @@ static void warp_to_downtown(void) {
         set_status("Warp: no Downtown district in the list (see log)", 4000);
         return;
     }
+    warp_stage("warp stage 2: selection complete, path %s, target region %08x '%s' anchor (%.1f, %.1f, %.1f)\n",
+               used_fallback ? "fallback" : "district", target, tname, tx, ty, tz);
     uint32_t po = LD32(hero + 0x14u);
     if (!po) {
         vlog("warp: hero %08x has no po object\n", hero);
         set_status("Warp: hero has no position object", 3000);
         return;
     }
+    warp_stage("warp stage 3: po resolved, po %08x\n", po);
     /* Unlock the region first, as the debug menu does (status bit 0). */
     ST8(target + WARP_REGION_STATUS, (uint8_t)(LD8(target + WARP_REGION_STATUS) & 0xFEu));
+    warp_stage("warp stage 3b: unlock written, region %08x\n", target);
     if (!s_warp_po) s_warp_po = G(guest_alloc(64));
     for (int i = 0; i < 16; i++) ST32(s_warp_po + 4u * (uint32_t)i, LD32(po + 4u * (uint32_t)i));
     STF32(s_warp_po + 0x30u, tx);
@@ -875,7 +905,10 @@ static void warp_to_downtown(void) {
     STF32(s_warp_po + 0x38u, tz);
     {
         uint32_t args[3] = { hero, s_warp_po, 1 };
-        guest_call(WARP_TELEPORT_FN, 3, args);
+        warp_stage("warp stage 4: po copy complete, about to call, scratch po %08x args (%08x, %08x, %u)\n",
+                   s_warp_po, args[0], args[1], args[2]);
+        uint32_t warp_ret = guest_call(WARP_TELEPORT_FN, 3, args);
+        warp_stage("warp stage 5: guest_call returned, eax %08x\n", warp_ret);
     }
     vlog("warp: teleported hero %08x to '%s' district %u (%.1f, %.1f, %.1f)%s\n",
          hero, tname, tdistrict, tx, ty, tz,
