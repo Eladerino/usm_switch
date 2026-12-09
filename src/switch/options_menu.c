@@ -403,15 +403,25 @@ float options_get_view_distance(void) {
     return v[idx];
 }
 
-int options_get_fps_cap(void) {
+/* The frame rate cap is latched: the Perf row is a pending choice, and the
+   value pace() runs at changes only when the loaded settings are applied at
+   boot (options_menu_init) or when a save succeeds (save_settings). Unsaved
+   row edits, including stray inputs delivered to a stuck-open overlay, never
+   reach the engine. */
+static int s_fps_cap_applied = 30;
+
+static int fps_cap_for_row(int idx) {
     static const int c[] = {20, 30, 40};
-    int idx = s_perf_rows[0].cur;
     if (idx < 0 || idx >= 3) idx = 1;
     return c[idx];
 }
 
+int options_get_fps_cap(void) {
+    return s_fps_cap_applied;
+}
+
 int options_get_frame_gen(void) {
-    if (s_perf_rows[1].cur == 1 || s_perf_rows[0].cur == 2) {
+    if (s_perf_rows[1].cur == 1 || s_fps_cap_applied == 40) {
         return 1;
     }
     return 0;
@@ -523,6 +533,7 @@ static int save_settings(void) {
             s_debug_rows[0].cur, s_debug_rows[1].cur);
     ok &= file_commit(f, tmp, USM_DIR "settings.ini");
     ok &= R_SUCCEEDED(fsdevCommitDevice("save"));
+    if (ok) s_fps_cap_applied = fps_cap_for_row(s_perf_rows[0].cur);
     vlog("options: settings %s " USM_DIR "settings.ini\n", ok ? "saved to" : "NOT saved to");
     return ok;
 }
@@ -583,6 +594,7 @@ static void init_gui_gl(void);
 void options_menu_init(void) {
     reset_defaults();
     load_settings();
+    s_fps_cap_applied = fps_cap_for_row(s_perf_rows[0].cur);
     g_row = view_first_selectable(g_tab);
     options_apply_gpu_profile(s_perf_rows[4].cur);
     options_apply_cpu_clock(s_perf_rows[5].cur);
