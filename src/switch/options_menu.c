@@ -615,7 +615,14 @@ static void change_tab(int dir) {
 
 static void change_value(MenuRow* r, int midx, int dir) {
     if (r->num_opts <= 1) return;
-    r->cur = (r->cur + dir + r->num_opts) % r->num_opts;
+    /* Clamp at the ends, never wrap: one stray Left on the Resolution row
+       used to wrap Native 720p straight to Low 480p, and one on the Frame
+       rate cap row wrapped 20 FPS to 40. A step past an end is now a no-op. */
+    int old = r->cur;
+    r->cur += dir;
+    if (r->cur < 0) r->cur = 0;
+    if (r->cur > r->num_opts - 1) r->cur = r->num_opts - 1;
+    if (r->cur != old) vlog("options: change_value %s %d -> %d\n", r->name, old, r->cur);
     if (g_tab == TAB_PERF && midx == 4) s_pending_gpu = 1;
     if (g_tab == TAB_PERF && midx == 5) s_pending_cpu = 1;
 }
