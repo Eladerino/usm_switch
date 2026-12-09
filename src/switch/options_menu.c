@@ -501,18 +501,27 @@ static void reset_defaults(void) {
     s_debug_rows[2].cur = 0; /* Test prompts is one-shot, no stored state */
 }
 
+/* The res index load_settings read at boot (the reset_defaults value when
+   no file or key was present). save_settings writes resolution.txt only
+   when the Resolution row differs from it, so a port save cannot stomp the
+   guest's own resolution.txt choice (written by the registry shim when the
+   guest changes resolution in its own Options menu) with a stale row. */
+static int s_res_at_load = 0;
+
 /* 1 when both files were written (crash-safe, util.c file_begin / file_commit) and committed */
 static int save_settings(void) {
     char tmp[64];
     int ok = 1;
-    /* Save resolution choice to resolution.txt */
+    /* Save resolution choice to resolution.txt, but only when the row
+       changed since load: resolution.txt is also the guest's own store. */
     static const char* kResNames[] = {"1280x720", "1920x1080", "960x544", "640x480"};
     int r_idx = s_graphics_rows[3].cur;
-    if (r_idx >= 0 && r_idx < 4) {
+    if (r_idx >= 0 && r_idx < 4 && r_idx != s_res_at_load) {
         FILE* rf = file_begin(USM_DIR "resolution.txt", tmp, sizeof tmp);
         if (rf) {
             fprintf(rf, "%s\n", kResNames[r_idx]);
-            ok &= file_commit(rf, tmp, USM_DIR "resolution.txt");
+            if (file_commit(rf, tmp, USM_DIR "resolution.txt")) s_res_at_load = r_idx;
+            else ok = 0;
         } else ok = 0;
     }
     FILE* f = file_begin(USM_DIR "settings.ini", tmp, sizeof tmp);
@@ -539,6 +548,9 @@ static int save_settings(void) {
 }
 
 static void load_settings(void) {
+    /* Until a res= key says otherwise, the loaded value is the row's current
+       one (reset_defaults ran just before this at boot). */
+    s_res_at_load = s_graphics_rows[3].cur;
     file_recover(USM_DIR "settings.ini");
     FILE* f = fopen(USM_DIR "settings.ini", "r");
     if (!f) f = fopen("romfs:/settings.ini", "r");
@@ -587,6 +599,7 @@ static void load_settings(void) {
         }
     }
     fclose(f);
+    s_res_at_load = s_graphics_rows[3].cur;
 }
 
 static void init_gui_gl(void);
