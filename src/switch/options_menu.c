@@ -115,8 +115,8 @@ static MenuRow s_debug_rows[] = {
     {"FPS", 0, 1, {"-"}, "Presented frames per second, generated frames included (read-only)"},
     {"Frame time", 0, 1, {"-"}, "Average time between presented frames (read-only)"},
     /* Warp (model 5): session-only action, nothing persisted. The destination
-       is the game's own region list, selected by district id at press time
-       (below). */
+       is the game's own region list, selected by the downtown name
+       rectangle at press time (below). */
     {"Warp to Downtown", 0, 1, {"[ Warp ]"}, "Teleport to the Downtown region, the dense Manhattan core - closes the menu"}
 };
 
@@ -683,49 +683,69 @@ static int repeat_axis(uint64_t kDown, uint64_t kHeld, u64 neg, u64 pos,
    spawn district is a peninsula, roughly 1 km of open water away), so the
    overlay teleports the hero there through the game's own machinery, the
    same calls the PC debug menu uses:
-   - The hero entity is the one the game's own "hero" script function
-     (0x67BBA0) resolves: world = [0x95C770] (the world_dynamics_system
-       singleton), player object = [world + 0x230], hero = [player + 0x1C].
+   - The hero entity comes from the chain the game's own "hero" script
+     function (0x67BBA0) reads: world = [0x95C770] (the
+     world_dynamics_system singleton), player object = [world + 0x230],
+     and the value at [player + 0x1C]. That value is not the entity
+     pointer: it is the hero's entity HANDLE, the script VM's entity
+     reference. The game's own resolver fi_601580 (0x601580) turns a
+     handle into the entity: index = handle & 0x3FFF (valid only below
+     0x2800), the entity handle table at [0x95A0D0] holds 8-byte entries
+     {entity pointer, handle}, and the entry's pointer may be used only
+     when the handle stored in the entry equals the handle presented
+     (the handle's high bits are a generation counter, so a stale handle
+     for a recycled slot fails the compare). The handler replicates that
+     resolution as reads; it calls no guest function for it.
    - Destinations are the game's region list: count at [0x95C920], array
      base at [0x95C924], each region 0x134 bytes with its name pointer at
-     +0x2C, status byte at +0x50 (bit 0 = locked), anchor position at
-     +0xA4/+0xA8/+0xAC and district id at +0xC0. The layout is the one the
-     debug menu's region struct documents; the struct size and the status
-     and anchor offsets match what this build's flight logs show.
-   - Target selection is by district, not by name. Region names are
-     two-letter grid codes (the Dec 8 proof flight enumerated all 229
-     regions and found no district name among them, so the original
-     name search could never match). The game's district_name(num)
-     getter (0x5C23C0) is a pure index into the name table at 0x937010,
-     which reads 0=Queens, 1=Uptown, 2=Midtown, 3=Downtown. Among the
-     Downtown regions with a ground anchor (interior markers and the
-     y=1485.5 sentinel anchors over water excluded), the row picks the
-     anchor nearest the district centroid, unlocks it (status &= 0xFE,
-     as the debug menu's warp handler does) and teleports there. If no
-     Downtown ground region is found, it falls back to the ground anchor
-     nearest the downtown centroid (100, 415) taken from the Dec 8
-     flight's region census, and logs that it did.
+     +0x2C, status byte at +0x50 (bit 0 = locked) and anchor position at
+     +0xA4/+0xA8/+0xAC. The layout is the one the debug menu's region
+     struct documents; the struct size and the status and anchor offsets
+     match what this build's flight logs show. The dword at +0xC0 is a
+     per-region cell id (near-unique, running in row-major order over
+     the world grid), not a borough index: the game stores no borough
+     in the region struct (region_get_district_variant, 0x5503D0,
+     computes it through a name-keyed map lookup, with the dword at
+     +0xC4 as its miss fallback). The +0xC0 value is logged as "cell
+     id" only.
+   - Target selection is by name rectangle, not by district. Region
+     names are two-letter grid codes: the first letter is the
+     north-south row, the second the east-west column. The flight
+     censuses prove the downtown cells are exactly the rectangle rows
+     K to M by columns E to I: 15 ground cells whose anchors centre on
+     (67, 414). Among the rectangle members with a ground anchor
+     (interior markers and the y=1485.5 sentinel anchors over water
+     excluded), the row picks the anchor nearest the set centroid,
+     unlocks it (status &= 0xFE, as the debug menu's warp handler does)
+     and teleports there. If the rectangle set is empty, it falls back
+     to the ground anchor nearest the census centroid (100, 415), and
+     logs that it did.
    - The teleport itself is entity_teleport_abs_po (0x4F3890), a plain
      caller-cleaned function of three stack arguments: (entity, po, 1).
      Its own wrapper in the game (0x4F9070) builds the po argument by
      copying the entity's current po ([entity + 0x14], 16 dwords) and
      replacing the translation at +0x30..+0x38 with the target; this does
-     the same, so the hero keeps his facing. guest_call runs on the game
-     thread (options_menu_update is called from input polling), which is
-     the context guest calls require.
-   Every region in the list is logged with its district id on each
-   attempt, so a flight log shows the whole district map even if the
+     the same, so the hero keeps his facing. The call goes through
+     guest_call from options_menu_update, which is input polling, and
+     input polling runs on the render thread (gl.c calls input_poll;
+     input.c says so in its own comment), not the game thread. Whether
+     a guest call is safe from that context is the open question in
+     USM-WARP-CRASH-DESK.md; the execution context is deliberately not
+     changed here.
+   Every region in the list is logged with its cell id on each
+   attempt, so a flight log shows the whole region grid even if the
    selection ever fails. */
 #define WARP_TELEPORT_FN  0x004F3890u
 #define WARP_WORLD_PTR    0x0095C770u
+#define WARP_ENTITY_TABLE 0x0095A0D0u
+#define WARP_HANDLE_INDEX_MASK 0x3FFFu
 #define WARP_REGION_COUNT 0x0095C920u
 #define WARP_REGION_ARRAY 0x0095C924u
 #define WARP_REGION_SIZE  0x134u
 #define WARP_REGION_NAME  0x2Cu
 #define WARP_REGION_STATUS 0x50u
 #define WARP_REGION_POS   0xA4u
-#define WARP_REGION_DISTRICT 0xC0u
-#define WARP_DISTRICT_DOWNTOWN 3u
+#define WARP_REGION_CELL_ID 0xC0u
 #define WARP_FALLBACK_X   100.0f
 #define WARP_FALLBACK_Z   415.0f
 
@@ -741,8 +761,18 @@ static int warp_is_ground_anchor(const char* nm, float y) {
     return 1;
 }
 
+static int warp_is_downtown_name(const char* nm) {
+    /* The downtown cells are the name rectangle rows K to M by columns
+       E to I: a two-letter name whose first letter is in {K, L, M} and
+       whose second is in {E, F, G, H, I}. The names are static world
+       data, so the rule is stable across sessions and saves. */
+    if (!nm[0] || !nm[1] || nm[2]) return 0;
+    if (nm[0] != 'K' && nm[0] != 'L' && nm[0] != 'M') return 0;
+    if (nm[1] < 'E' || nm[1] > 'I') return 0;
+    return 1;
+}
+
 static void warp_read_region(uint32_t r, char* nm, size_t nmcap,
-                             uint32_t* district,
                              float* x, float* y, float* z) {
     uint32_t np = LD32(r + WARP_REGION_NAME);
     size_t k = 0;
@@ -754,7 +784,6 @@ static void warp_read_region(uint32_t r, char* nm, size_t nmcap,
         }
     }
     nm[k] = 0;
-    *district = LD32(r + WARP_REGION_DISTRICT);
     *x = LDF32(r + WARP_REGION_POS);
     *y = LDF32(r + WARP_REGION_POS + 4);
     *z = LDF32(r + WARP_REGION_POS + 8);
@@ -782,10 +811,25 @@ static void warp_to_downtown(void) {
         set_status("Warp: world not ready yet", 3000);
         return;
     }
+    /* [player + 0x1C] is the hero's entity HANDLE, not the entity
+       pointer. Resolve it the way the game's own resolver fi_601580
+       does, as reads only: the entry at table + index*8 is {entity
+       pointer, handle}, and the pointer may be used only when the
+       stored handle equals the one presented. Any failure takes the
+       no-hero path below. */
     uint32_t player = LD32(world + 0x230u);
-    uint32_t hero = player ? LD32(player + 0x1Cu) : 0;
+    uint32_t handle = player ? LD32(player + 0x1Cu) : 0;
+    uint32_t table = LD32(WARP_ENTITY_TABLE);
+    uint32_t index = handle & WARP_HANDLE_INDEX_MASK;
+    uint32_t stored = 0;
+    uint32_t hero = 0;
+    if (handle && index < 0x2800u) {
+        stored = LD32(table + index * 8u + 4u);
+        if (stored == handle) hero = LD32(table + index * 8u);
+    }
     if (!hero) {
-        vlog("warp: no hero (world+0x230 = %08x)\n", player);
+        vlog("warp: no hero (world+0x230 = %08x, handle %08x, table %08x, index %u, stored %08x)\n",
+             player, handle, table, index, stored);
         set_status("Warp: no hero in the world yet", 3000);
         return;
     }
@@ -796,32 +840,31 @@ static void warp_to_downtown(void) {
         set_status("Warp: region list not ready", 3000);
         return;
     }
-    warp_stage("warp stage 0: handler entered, world %08x player %08x hero %08x count %u base %08x\n",
-               world, player, hero, count, base);
+    warp_stage("warp stage 0: handler entered, world %08x player %08x hero %08x count %u base %08x handle %08x table %08x index %u stored %08x resolved %08x\n",
+               world, player, hero, count, base, handle, table, index, stored, hero);
     {
         Ctx* ctx = rc_ctx();
         warp_stage("warp stage 0: thread %p ctx %p esp %08x\n",
                    (void*)pthread_self(), (void*)ctx, ctx ? ctx->esp : 0);
     }
-    /* Pass 1: log every region with its district; accumulate the
-       Downtown centroid and the geometric fallback candidate. */
+    /* Pass 1: log every region with its cell id; accumulate the
+       downtown rectangle centroid and the geometric fallback
+       candidate. */
     uint32_t n_downtown = 0;
     double sum_x = 0, sum_z = 0;
     uint32_t fb_target = 0;
     char fb_name[64] = {0};
-    uint32_t fb_district = 0;
     float fb_x = 0, fb_y = 0, fb_z = 0;
     double fb_best = 0;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t r = base + i * WARP_REGION_SIZE;
         char nm[64];
-        uint32_t district;
         float x, y, z;
-        warp_read_region(r, nm, sizeof nm, &district, &x, &y, &z);
-        vlog("warp: region %u '%s' district %u at (%.1f, %.1f, %.1f)\n",
-             i, nm, district, x, y, z);
+        warp_read_region(r, nm, sizeof nm, &x, &y, &z);
+        vlog("warp: region %u '%s' cell id %u at (%.1f, %.1f, %.1f)\n",
+             i, nm, LD32(r + WARP_REGION_CELL_ID), x, y, z);
         if (!warp_is_ground_anchor(nm, y)) continue;
-        if (district == WARP_DISTRICT_DOWNTOWN) {
+        if (warp_is_downtown_name(nm)) {
             n_downtown++;
             sum_x += x;
             sum_z += z;
@@ -833,7 +876,6 @@ static void warp_to_downtown(void) {
             if (!fb_target || d2 < fb_best) {
                 fb_target = r;
                 memcpy(fb_name, nm, sizeof fb_name);
-                fb_district = district;
                 fb_x = x; fb_y = y; fb_z = z;
                 fb_best = d2;
             }
@@ -843,20 +885,18 @@ static void warp_to_downtown(void) {
                n_downtown, fb_target ? "exists" : "none");
     uint32_t target = 0;
     char tname[64] = {0};
-    uint32_t tdistrict = 0;
     float tx = 0, ty = 0, tz = 0;
     int used_fallback = 0;
     if (n_downtown) {
-        /* Pass 2: the Downtown ground anchor nearest the centroid. */
+        /* Pass 2: the rectangle member nearest the set centroid. */
         double cx = sum_x / n_downtown, cz = sum_z / n_downtown;
         double best = 0;
         for (uint32_t i = 0; i < count; i++) {
             uint32_t r = base + i * WARP_REGION_SIZE;
             char nm[64];
-            uint32_t district;
             float x, y, z;
-            warp_read_region(r, nm, sizeof nm, &district, &x, &y, &z);
-            if (district != WARP_DISTRICT_DOWNTOWN) continue;
+            warp_read_region(r, nm, sizeof nm, &x, &y, &z);
+            if (!warp_is_downtown_name(nm)) continue;
             if (!warp_is_ground_anchor(nm, y)) continue;
             {
                 double dx = (double)x - cx, dz = (double)z - cz;
@@ -864,30 +904,28 @@ static void warp_to_downtown(void) {
                 if (!target || d2 < best) {
                     target = r;
                     memcpy(tname, nm, sizeof tname);
-                    tdistrict = district;
                     tx = x; ty = y; tz = z;
                     best = d2;
                 }
             }
         }
-        vlog("warp: downtown district: %u ground regions, centroid (%.1f, %.1f), target '%s'\n",
+        vlog("warp: downtown rectangle: %u ground regions, centroid (%.1f, %.1f), target '%s'\n",
              n_downtown, cx, cz, tname);
     } else if (fb_target) {
         target = fb_target;
         memcpy(tname, fb_name, sizeof tname);
-        tdistrict = fb_district;
         tx = fb_x; ty = fb_y; tz = fb_z;
         used_fallback = 1;
-        vlog("warp: no downtown district ground regions; geometric fallback target '%s' district %u at (%.1f, %.1f, %.1f)\n",
-             tname, tdistrict, tx, ty, tz);
+        vlog("warp: no downtown rectangle ground regions; geometric fallback target '%s' at (%.1f, %.1f, %.1f)\n",
+             tname, tx, ty, tz);
     }
     if (!target) {
         vlog("warp: no usable warp target in %u regions\n", count);
-        set_status("Warp: no Downtown district in the list (see log)", 4000);
+        set_status("Warp: no Downtown region in the list (see log)", 4000);
         return;
     }
     warp_stage("warp stage 2: selection complete, path %s, target region %08x '%s' anchor (%.1f, %.1f, %.1f)\n",
-               used_fallback ? "fallback" : "district", target, tname, tx, ty, tz);
+               used_fallback ? "fallback" : "rectangle", target, tname, tx, ty, tz);
     uint32_t po = LD32(hero + 0x14u);
     if (!po) {
         vlog("warp: hero %08x has no po object\n", hero);
@@ -910,8 +948,8 @@ static void warp_to_downtown(void) {
         uint32_t warp_ret = guest_call(WARP_TELEPORT_FN, 3, args);
         warp_stage("warp stage 5: guest_call returned, eax %08x\n", warp_ret);
     }
-    vlog("warp: teleported hero %08x to '%s' district %u (%.1f, %.1f, %.1f)%s\n",
-         hero, tname, tdistrict, tx, ty, tz,
+    vlog("warp: teleported hero %08x to '%s' (%.1f, %.1f, %.1f)%s\n",
+         hero, tname, tx, ty, tz,
          used_fallback ? " (geometric fallback)" : "");
     set_status("Warped to Downtown", 3000);
     g_open = 0;  /* land with the menu closed, like the debug menu does */
