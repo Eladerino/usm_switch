@@ -43,6 +43,11 @@ enum {
 enum { DEV_KEYBOARD = 1, DEV_MOUSE = 2, DEV_PAD = 3 };
 #define PAD_GUID 0x53574954u  /* "SWIT": Switch gamepad instance GUID */
 
+/* Rumble proof build: the pad advertises DirectInput force feedback and every effect call the guest
+   makes is logged, but nothing drives vibration (no hid vibration call exists in this build). The open
+   question is whether the guest issues force feedback calls at all; see USM-RUMBLE-DESK.md. */
+#define DIDC_FORCEFEEDBACK 0x100u
+
 static uint8_t g_keys[256], g_prev[256], g_mouse[2], g_mprev[2], g_pad_prev[16];
 static uint32_t g_seq = 0;
 static int32_t g_min[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -378,13 +383,13 @@ static void dev_EnumObjects(Ctx* c) {
 
 static void dev_GetCapabilities(Ctx* c) {
     uint32_t p = ARG(1), k = (uint32_t)dev_kind(c);
-    ST32(p + 4, 1);  /* DIDC_ATTACHED */
+    ST32(p + 4, k == DEV_PAD ? (1u | DIDC_FORCEFEEDBACK) : 1u);  /* DIDC_ATTACHED; the pad also claims force feedback */
     ST32(p + 8, k == DEV_PAD ? 0x0215 : k == DEV_KEYBOARD ? 0x13 : 0x12);
     ST32(p + 12, k == DEV_PAD ? 4 : k == DEV_MOUSE ? 2 : 0);
     ST32(p + 16, k == DEV_PAD ? 10 : k == DEV_MOUSE ? 3 : 128);
     ST32(p + 20, k == DEV_PAD ? 1 : 0);
-    vlog("GetCapabilities dev %u: type=0x%x axes=%u buttons=%u attached=1\n",
-         k, LD32(p + 8), LD32(p + 12), LD32(p + 16));
+    vlog("GetCapabilities dev %u: type=0x%x axes=%u buttons=%u flags=%08x\n",
+         k, LD32(p + 8), LD32(p + 12), LD32(p + 16), LD32(p + 4));
     c->eax = 0;
 }
 
@@ -417,7 +422,246 @@ static void dev_GetProperty(Ctx* c) {
     c->eax = 0;
 }
 
-static void dev_CreateEffect(Ctx* c) { ST32(ARG(3), 0); c->eax = 0x80004001u; }
+/* --- DirectInput force feedback: logging only (rumble proof build) ---------------------------------------
+   The guest's only rumble path is DirectInput effects. This build advertises them (the capabilities bit in
+   dev_GetCapabilities, the enumeration in dev_EnumEffects), accepts CreateEffect, and logs the GUID and the
+   DIEFFECT of every call, returning a logging effect object whose methods log and succeed. No hid vibration
+   call exists anywhere in the build: if the guest never calls, a full session log says so by its silence,
+   and the feature stops there. */
+
+/* DIEFFECT (32-bit): duration at +8 (microseconds, 0xFFFFFFFF is infinite), gain at +16 (0..10000),
+   type-specific size at +44 and pointer at +48. DIEFFECTINFOA is 292 bytes: guid at +4, type at +20,
+   static and dynamic params at +24 and +28, name at +32. */
+typedef struct { uint32_t d1; uint32_t type; const char* name; } EffType;
+/* DIEFT: 1 constant force, 2 ramp force, 3 condition, 5 periodic, 6 custom force */
+static const EffType eff_types[] = {
+    {0x13541C20u, 1, "Constant Force"}, {0x13541C21u, 2, "Ramp Force"},
+    {0x13541C22u, 5, "Square"}, {0x13541C23u, 5, "Sine"}, {0x13541C24u, 5, "Triangle"},
+    {0x13541C25u, 5, "Sawtooth Up"}, {0x13541C26u, 5, "Sawtooth Down"},
+    {0x13541C27u, 3, "Spring"}, {0x13541C28u, 3, "Damper"}, {0x13541C29u, 3, "Inertia"},
+    {0x13541C2Au, 3, "Friction"}, {0x13541C2Bu, 6, "Custom Force"}
+};
+
+static const EffType* eff_type_of(uint32_t guid) {
+    if (!guid) return NULL;
+    if (LD32(guid + 4) != 0x11D08E33u || LD32(guid + 8) != 0xA000D09Au || LD32(guid + 12) != 0x356EA0C9u)
+        return NULL;  /* the standard effect GUIDs share all but the first dword */
+    uint32_t d1 = LD32(guid);
+    for (unsigned i = 0; i < sizeof eff_types / sizeof *eff_types; i++)
+        if (eff_types[i].d1 == d1) return &eff_types[i];
+    return NULL;
+}
+
+static void eff_fill_info(uint32_t o, const EffType* t) {
+    memset(H(o), 0, 292);
+    ST32(o, 292);
+    ST32(o + 4, t->d1);
+    ST32(o + 8, 0x11D08E33u);
+    ST32(o + 12, 0xA000D09Au);
+    ST32(o + 16, 0x356EA0C9u);
+    ST32(o + 20, t->type);
+    ST32(o + 24, 0x3FFu);  /* DIEP_ALLPARAMS: every DIEFFECT field is fair game */
+    ST32(o + 28, 0x3FFu);
+    strcpy((char*)H(o + 32), t->name);
+}
+
+#define EFF_SLOTS 32
+typedef struct {
+    int used, playing;
+    const EffType* type;
+    uint32_t guid[4];
+    uint32_t duration, gain, cbtsp;
+    uint8_t tsp[16];
+} EffSlot;
+static EffSlot g_eff[EFF_SLOTS];
+static uint32_t vt_eff;
+
+static void eff_store(EffSlot* s, uint32_t eff) {
+    if (!eff) return;
+    s->duration = LD32(eff + 8);
+    s->gain = LD32(eff + 16);
+    s->cbtsp = LD32(eff + 44);
+    uint32_t tsp = LD32(eff + 48);
+    memset(s->tsp, 0, sizeof s->tsp);
+    if (tsp && s->cbtsp) memcpy(s->tsp, H(tsp), s->cbtsp < 16 ? s->cbtsp : 16);
+}
+
+static void eff_log_params(const char* what, int slot, const EffType* t, uint32_t eff) {
+    if (!eff) { vlog("%s slot %d: no DIEFFECT\n", what, slot); return; }
+    uint32_t dur = LD32(eff + 8), gain = LD32(eff + 16), cbt = LD32(eff + 44), tsp = LD32(eff + 48);
+    const char* name = t ? t->name : "unknown type";
+    if (t && t->type == 1 && tsp && cbt >= 4)
+        vlog("%s slot %d: %s duration %u gain %u, constant magnitude %d\n",
+             what, slot, name, dur, gain, (int32_t)LD32(tsp));
+    else if (t && t->type == 5 && tsp && cbt >= 16)
+        vlog("%s slot %d: %s duration %u gain %u, periodic magnitude %u period %u\n",
+             what, slot, name, dur, gain, LD32(tsp), LD32(tsp + 12));
+    else if (t && t->type == 2 && tsp && cbt >= 8)
+        vlog("%s slot %d: %s duration %u gain %u, ramp start %d end %d\n",
+             what, slot, name, dur, gain, (int32_t)LD32(tsp), (int32_t)LD32(tsp + 4));
+    else
+        vlog("%s slot %d: %s duration %u gain %u, type-specific %u bytes at %08x\n",
+             what, slot, name, dur, gain, cbt, tsp);
+}
+
+static int eff_slot_of(Ctx* c) {
+    int s = (int)LD32(ARG(0) + 8);
+    return s >= 0 && s < EFF_SLOTS && g_eff[s].used ? s : -1;
+}
+
+static void eff_Initialize(Ctx* c) { vlog("effect Initialize: slot %d\n", eff_slot_of(c)); c->eax = 0; }
+
+static void eff_GetEffectGuid(Ctx* c) {
+    int s = eff_slot_of(c);
+    if (s < 0) { c->eax = 0x80004001u; return; }
+    for (int i = 0; i < 4; i++) ST32(ARG(1) + 4 * i, g_eff[s].guid[i]);
+    c->eax = 0;
+}
+
+static void eff_GetParameters(Ctx* c) {
+    int s = eff_slot_of(c);
+    uint32_t eff = ARG(1);
+    if (s >= 0 && eff) {
+        ST32(eff + 8, g_eff[s].duration);
+        ST32(eff + 16, g_eff[s].gain);
+        ST32(eff + 44, g_eff[s].cbtsp);
+        uint32_t tsp = LD32(eff + 48);
+        if (tsp && g_eff[s].cbtsp)
+            memcpy(H(tsp), g_eff[s].tsp, g_eff[s].cbtsp < 16 ? g_eff[s].cbtsp : 16);
+    }
+    c->eax = 0;
+}
+
+static void eff_SetParameters(Ctx* c) {
+    int s = eff_slot_of(c);
+    if (s >= 0) {
+        eff_store(&g_eff[s], ARG(1));
+        eff_log_params("effect SetParameters:", s, g_eff[s].type, ARG(1));
+    }
+    c->eax = 0;
+}
+
+static void eff_Start(Ctx* c) {
+    int s = eff_slot_of(c);
+    if (s >= 0) g_eff[s].playing = 1;
+    vlog("effect Start: slot %d (%s) iterations %u flags %08x\n",
+         s, s >= 0 && g_eff[s].type ? g_eff[s].type->name : "unknown type", ARG(1), ARG(2));
+    c->eax = 0;
+}
+
+static void eff_Stop(Ctx* c) {
+    int s = eff_slot_of(c);
+    if (s >= 0) g_eff[s].playing = 0;
+    vlog("effect Stop: slot %d\n", s);
+    c->eax = 0;
+}
+
+static void eff_GetEffectStatus(Ctx* c) {
+    int s = eff_slot_of(c);
+    if (ARG(1)) ST32(ARG(1), s >= 0 && g_eff[s].playing ? 1u : 0u);  /* DIEGES_PLAYING */
+    c->eax = 0;
+}
+
+static void eff_Download(Ctx* c) { c->eax = 0; }  /* host-side effects need no download step */
+
+static void eff_Unload(Ctx* c) {
+    int s = eff_slot_of(c);
+    if (s >= 0) g_eff[s].playing = 0;
+    c->eax = 0;
+}
+
+static void eff_Escape(Ctx* c) { c->eax = 0; }
+
+/* com.c's Release_ behaviour, plus the slot goes back on the free list at zero */
+static void eff_Release(Ctx* c) {
+    uint32_t* rc = H(ARG(0) + 4);
+    uint32_t n = *rc ? __atomic_sub_fetch(rc, 1, __ATOMIC_SEQ_CST) : 0;
+    if (n == 0) {
+        int s = (int)LD32(ARG(0) + 8);
+        if (s >= 0 && s < EFF_SLOTS) g_eff[s].used = 0;
+    }
+    c->eax = n;
+}
+
+static const ShimDef eff_impl[] = {
+    {"Initialize", eff_Initialize}, {"GetEffectGuid", eff_GetEffectGuid},
+    {"GetParameters", eff_GetParameters}, {"SetParameters", eff_SetParameters},
+    {"Start", eff_Start}, {"Stop", eff_Stop}, {"GetEffectStatus", eff_GetEffectStatus},
+    {"Download", eff_Download}, {"Unload", eff_Unload}, {"Escape", eff_Escape},
+    {"Release", eff_Release}, {NULL, NULL}
+};
+
+static void dev_CreateEffect(Ctx* c) {
+    uint32_t guid = ARG(1), eff = ARG(2), out = ARG(3);
+    if (!vt_eff) vt_eff = com_vtable("IDirectInputEffect", eff_impl);
+    const EffType* t = eff_type_of(guid);
+    int s = -1;
+    for (int i = 0; i < EFF_SLOTS; i++) if (!g_eff[i].used) { s = i; break; }
+    if (s < 0) {
+        ST32(out, 0);
+        vlog("CreateEffect: no free effect slot\n");
+        c->eax = 0x8007000Eu;
+        return;
+    }
+    EffSlot* sl = &g_eff[s];
+    memset(sl, 0, sizeof *sl);
+    sl->used = 1;
+    sl->type = t;
+    if (guid) for (int i = 0; i < 4; i++) sl->guid[i] = LD32(guid + 4 * i);
+    eff_store(sl, eff);
+    vlog("CreateEffect: guid %08x %08x %08x %08x (%s)\n",
+         sl->guid[0], sl->guid[1], sl->guid[2], sl->guid[3], t ? t->name : "unknown type");
+    eff_log_params("CreateEffect:", s, t, eff);
+    uint32_t o = com_new(vt_eff, 16);
+    ST32(o + 8, (uint32_t)s);  /* the slot rides in the object, like the device kind in di_CreateDevice */
+    ST32(out, o);
+    c->eax = 0;
+}
+
+static void dev_EnumEffects(Ctx* c) {
+    if (dev_kind(c) != DEV_PAD) { c->eax = 0; return; }
+    static const uint8_t listed[] = {0, 2, 3, 4, 5, 6};  /* constant force and the periodic waveforms */
+    static uint32_t o;
+    if (!o) o = G(guest_alloc(292));
+    uint32_t cb = ARG(1), ref = ARG(2), filter = ARG(3) & 0xFFu;
+    int enumerated = 0;
+    for (unsigned i = 0; i < sizeof listed / sizeof *listed; i++) {
+        const EffType* t = &eff_types[listed[i]];
+        if (filter && filter != t->type) continue;
+        eff_fill_info(o, t);
+        uint32_t args[2] = {o, ref};
+        enumerated++;
+        if (!guest_call(cb, 2, args)) break;  /* the callback returns DIENUM_STOP (0) to stop */
+    }
+    vlog("EnumEffects DEV_PAD: enumerated %d effect types (filter %u)\n", enumerated, filter);
+    c->eax = 0;
+}
+
+static void dev_GetEffectInfo(Ctx* c) {
+    const EffType* t = eff_type_of(ARG(2));
+    if (!t) {
+        if (ARG(2))
+            vlog("GetEffectInfo: unknown guid %08x %08x %08x %08x\n",
+                 LD32(ARG(2)), LD32(ARG(2) + 4), LD32(ARG(2) + 8), LD32(ARG(2) + 12));
+        c->eax = 0x80070002u;
+        return;
+    }
+    eff_fill_info(ARG(1), t);
+    vlog("GetEffectInfo: %s\n", t->name);
+    c->eax = 0;
+}
+
+static void dev_GetForceFeedbackState(Ctx* c) {
+    if (dev_kind(c) != DEV_PAD) { c->eax = 0x80004001u; return; }
+    int playing = 0;
+    for (int i = 0; i < EFF_SLOTS; i++) if (g_eff[i].used && g_eff[i].playing) playing = 1;
+    /* DIGFFS: actuators enabled and on, power on, both switches on; STOPPED while nothing plays */
+    uint32_t st = 0x1F0u | (playing ? 0u : 0x2u);
+    if (ARG(1)) ST32(ARG(1), st);
+    static uint32_t last = 0xFFFFFFFFu;
+    if (st != last) { vlog("GetForceFeedbackState: state %08x\n", st); last = st; }
+    c->eax = 0;
+}
 static void dev_Ok(Ctx* c) { c->eax = 0; }
 static void dev_NotFound(Ctx* c) { c->eax = 0x80070002u; }
 static void dev_NoImpl(Ctx* c) { c->eax = 0x80004001u; }
@@ -429,8 +673,8 @@ static const ShimDef dev_impl[] = {
     {"GetProperty", dev_GetProperty}, {"CreateEffect", dev_CreateEffect},
     {"SetDataFormat", dev_Ok}, {"SetCooperativeLevel", dev_Ok}, {"Acquire", dev_Ok},
     {"Unacquire", dev_Ok}, {"Poll", dev_Ok}, {"SetEventNotification", dev_Ok},
-    {"GetObjectInfo", dev_NotFound}, {"EnumEffects", dev_Ok},
-    {"GetEffectInfo", dev_NotFound}, {"GetForceFeedbackState", dev_NoImpl},
+    {"GetObjectInfo", dev_NotFound}, {"EnumEffects", dev_EnumEffects},
+    {"GetEffectInfo", dev_GetEffectInfo}, {"GetForceFeedbackState", dev_GetForceFeedbackState},
     {"EnumCreatedEffectObjects", dev_Ok}, {"EnumEffectsInFile", dev_Ok},
     {"GetImageInfo", dev_NoImpl}, {NULL, NULL}
 };
