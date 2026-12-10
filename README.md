@@ -20,6 +20,8 @@ A native Nintendo Switch port of **Ultimate Spider-Man (PC, 2005)**, built by st
   > [!WARNING]
   > Frame generation is strictly experimental and does not work smoothly just yet. For the best and smoothest gameplay experience, leave Frame Generation **Off** and play at native 30 FPS.
 
+Note: choosing the 40 FPS frame-rate cap also enables Frame Generation — the game runs 30 real frames per second and presents 40 by blending every 3rd frame with the previous one. There is no 40-real-frames mode on this hardware. The blended frames can ghost slightly on fast motion.
+
 ---
 
 ## Features
@@ -27,13 +29,14 @@ A native Nintendo Switch port of **Ultimate Spider-Man (PC, 2005)**, built by st
 - **Native Horizon OS Execution**: Runs as a standard Homebrew NRO application (`usm_switch.nro`) directly on Nintendo Switch hardware.
 - **High-Definition Rendering (720p / 1080p)**: Native 1280x720 internal rendering for crisp handheld play, with optional 1920x1080 mode for docked play.
 - **Framerate Targets & Overclocking Profiles**: Configurable frame rate caps (20 / 30 / 40 FPS) with integrated official Nintendo GPU performance profiles (Stock 307 MHz / Boost 384 MHz / High 460 MHz) and CPU clocks (Stock 1020 MHz / Boost 1224 MHz / High 1581 MHz / Max 1785 MHz via `clkrst`), automatically restored to stock on exit.
-- **SwitchWaker In-Game Overlay Menu**: Accessible at any moment during gameplay by pressing **Minus (`-`)** or **L + R + Plus**:
+- **SwitchWaker In-Game Overlay Menu**: Accessible at any moment during gameplay by pressing **Minus (`-`)** or **L + R + Plus**. Grouped tabs in the game's comic palette (maroon banners, yellow titles, orange values), with real Switch button icons in the Controller Map:
   - **Graphics**: View Distance, Manhattan Fog, Particle Detail, Resolution Mode (720p Crisp / 1080p Docked / 544p / 480p).
-  - **Controls**: Camera Invert X/Y, Stick Sensitivity, HD Rumble, Swap A/B buttons, plus a complete read-only controller button mapping table.
+  - **Controls**: Camera Stick Sensitivity, Swap A/B buttons, plus a complete controller button mapping table (Swap-aware; camera invert lives in the game's own Options menu).
   - **Performance**: Frame rate cap (20 / 30 / 40 FPS), Frame Generation toggle (Experimental), VSync, On-Screen FPS Counter, GPU Performance Profile, CPU Overclock, Traffic & Pedestrian Density.
   - **QoL**: Skip intro movies, Fast map pause.
-  - **System**: Save settings to SD (`settings.ini` & `resolution.txt`), Restore player defaults.
-  - **Debug**: Wireframe mode, Session logging (`log.txt`), Available Horizon RAM monitor.
+  - **System**: Save settings to SD, Reset all settings (deletes `settings.ini`, `registry.txt` and `resolution.txt`), Quit Game, plus a read-only Session section showing the build commit, selected clocks, and settings file.
+  - **Debug**: Wireframe mode, Session logging (`log.txt`), Test prompts (shows the button prompts with real icons), live FPS / frame-time rows.
+  The overlay also shows the build commit on the System tab, applies GPU/CPU clock changes when you release the button (not on every step), and requires Confirm twice within 2 seconds for Quit and Reset.
 - **Native Joy-Con & Pro Controller Mapping**: Native Switch button layout with dedicated buttons for Jump, Web Zip, Web Swing, Attacks, Pause, and Map on Left Stick Click.
 - **Clean In-Game Exit**: Selecting "Quit" from the in-game main menu cleanly restores hardware clocks and exits the application back to Horizon OS / Home menu without freezing.
 - **Full Video & Audio**: Integrated Bink video cutscenes (via FFmpeg) and full 3D positional DirectSound streaming.
@@ -57,6 +60,7 @@ A native Nintendo Switch port of **Ultimate Spider-Man (PC, 2005)**, built by st
   ```
 - `cmake`, `ninja`, and `git`.
 - **switch-glad** (`sudo dkp-pacman -S switch-glad`): the port links against glad for its OpenGL loader; without it the build fails on a missing `glad/glad.h`. If you install glad into a local prefix instead of the standard portlibs location, pass its include/lib paths to CMake (e.g. `-DCMAKE_C_FLAGS="-I<glad-prefix>/include"` and add `<glad-prefix>/lib` to `CMAKE_EXE_LINKER_FLAGS`).
+- **Linker specs (TEXTREL)**: the link uses a generated specs file (`switch/usm_switch.specs.in` → `usm_switch.specs`) that routes libstdc++/newlib `.rodata` into `.data.rel.ro`. Do not add `-z,notext` to the link — it reintroduces the `2168-0002` startup crash (text relocations into read-only `.rodata`) that this setup eliminates. Verify with `readelf`: the NRO must show no `DT_TEXTREL`.
 
 ---
 
@@ -188,7 +192,7 @@ The port uses the native Switch button layout. Tutorial prompts and the in-game 
 | **Left Stick Click (LS)** | **Open City Map** |
 | **Right Stick Click (RS)** | **Center Camera Behind Player** |
 | **Plus (`+`)** | **Pause Game** / In-game Menu |
-| **Minus (`-`)** or **L+R+Plus** | **SwitchWaker Overlay Menu** (Settings & Performance) |
+| **Minus (`-`)** or **L+R+Plus** | **This overlay menu** (Settings & Performance) |
 
 ---
 
