@@ -23,9 +23,9 @@ static int g_open = 0;
 static int g_tab = 0;
 static int g_row = 0;
 
-enum { TAB_GRAPHICS, TAB_CONTROLS, TAB_PERF, TAB_QOL, TAB_SYSTEM, TAB_DEBUG, NUM_TABS };
+enum { TAB_GRAPHICS, TAB_CONTROLS, TAB_PERF, TAB_QOL, TAB_SYSTEM, TAB_DEBUG, TAB_CHEATS, NUM_TABS };
 static const char* kTabNames[NUM_TABS] = {
-    "Graphics", "Controls", "Performance", "QoL", "System", "Debug"
+    "Graphics", "Controls", "Performance", "QoL", "System", "Debug", "Cheats"
 };
 
 typedef struct {
@@ -120,8 +120,18 @@ static MenuRow s_debug_rows[] = {
     {"Warp to Downtown", 0, 1, {"[ Warp ]"}, "Teleport to the Downtown region, the dense Manhattan core - closes the menu"}
 };
 
+static MenuRow s_cheats_rows[] = {
+    /* Session-only (see the Cheats block below): cur mirrors guest memory,
+       refreshed when the tab opens, and no settings key reads or writes
+       these rows. */
+    {"God Mode", 0, 2, {"Off", "On"}, "Take no damage - the game's own god flag, this session only"},
+    {"Mega God Mode", 0, 2, {"Off", "On"}, "The game's second god-mode tier, this session only"},
+    {"Ultra God Mode", 0, 2, {"Off", "On"}, "The game's third god-mode tier, the destroy tier, this session only"},
+    {"Time of Day", 0, 4, {"0", "1", "2", "3"}, "Cycle the city lighting through the game's four times of day, this session only"}
+};
+
 static MenuRow* s_tab_rows[NUM_TABS] = {
-    s_graphics_rows, s_controls_rows, s_perf_rows, s_qol_rows, s_system_rows, s_debug_rows
+    s_graphics_rows, s_controls_rows, s_perf_rows, s_qol_rows, s_system_rows, s_debug_rows, s_cheats_rows
 };
 
 /* Grouped views over the unchanged model arrays.
@@ -146,6 +156,8 @@ static MenuRow* s_tab_rows[NUM_TABS] = {
 #define HDR_SESSION  -11
 #define HDR_RUNTIME  -12
 #define HDR_WARP     -13
+#define HDR_GODMODE  -14
+#define HDR_WORLD    -15
 
 static const char* header_name(int h) {
     switch (h) {
@@ -162,6 +174,8 @@ static const char* header_name(int h) {
         case HDR_SESSION:  return "SESSION";
         case HDR_RUNTIME:  return "RUNTIME";
         case HDR_WARP:     return "WARP";
+        case HDR_GODMODE:  return "GOD MODE";
+        case HDR_WORLD:    return "WORLD";
         default: return "";
     }
 }
@@ -197,9 +211,13 @@ static const int8_t s_debug_view[] = {
     HDR_WARP, 5,
     HDR_RUNTIME, 3, 4,
 };
+static const int8_t s_cheats_view[] = {
+    HDR_GODMODE, 0, 1, 2,
+    HDR_WORLD, 3,
+};
 
 static const int8_t* s_tab_views[NUM_TABS] = {
-    s_graphics_view, s_controls_view, s_perf_view, s_qol_view, s_system_view, s_debug_view
+    s_graphics_view, s_controls_view, s_perf_view, s_qol_view, s_system_view, s_debug_view, s_cheats_view
 };
 
 static int s_tab_view_counts[NUM_TABS] = {
@@ -208,7 +226,8 @@ static int s_tab_view_counts[NUM_TABS] = {
     (int)(sizeof(s_perf_view)/sizeof(s_perf_view[0])),
     (int)(sizeof(s_qol_view)/sizeof(s_qol_view[0])),
     (int)(sizeof(s_system_view)/sizeof(s_system_view[0])),
-    (int)(sizeof(s_debug_view)/sizeof(s_debug_view[0]))
+    (int)(sizeof(s_debug_view)/sizeof(s_debug_view[0])),
+    (int)(sizeof(s_cheats_view)/sizeof(s_cheats_view[0]))
 };
 
 /* First selectable (non-header) view position of a tab. */
@@ -302,13 +321,17 @@ static void set_status(const char* msg, uint32_t ms) {
 /* GPU/CPU rows apply on release (see options_menu_update). */
 static void apply_pending_clocks(void);
 
+/* Cheats rows mirror guest memory; refreshed when the tab opens. */
+static void cheats_refresh(void);
+
 /* Remembered row per tab (view position), -1 = first selectable. */
-static int g_row_per_tab[NUM_TABS] = {-1, -1, -1, -1, -1, -1};
+static int g_row_per_tab[NUM_TABS] = {-1, -1, -1, -1, -1, -1, -1};
 
 int options_menu_is_open(void) { return g_open; }
 void options_menu_toggle(void) {
     g_open = !g_open;
     if (!g_open) apply_pending_clocks();
+    if (g_open && g_tab == TAB_CHEATS) cheats_refresh();
     /* g_row is kept across close/open: reopening lands on the last row. */
     vlog("options_menu: toggle called, now g_open = %d\n", g_open);
 }
@@ -639,6 +662,7 @@ static void change_tab(int dir) {
     g_tab = (g_tab + dir + NUM_TABS) % NUM_TABS;
     g_row = g_row_per_tab[g_tab] >= 0 ? g_row_per_tab[g_tab] : view_first_selectable(g_tab);
     s_armed_row = -1;
+    if (g_tab == TAB_CHEATS) cheats_refresh();
 }
 
 static void change_value(MenuRow* r, int midx, int dir) {
@@ -910,6 +934,77 @@ static void warp_to_downtown(void) {
     g_open = 0;  /* land with the menu closed, like the debug menu does */
 }
 
+/* ---- Cheats (Cheats tab, session-only) ----
+   Nothing here is persisted: no settings key reads or writes these rows,
+   nothing runs at boot, and the state itself lives in guest memory, so
+   it resets when the title exits.
+   - God / Mega / Ultra are the game's own debug flags, three independent
+     boolean bytes at 0x95A6A8, 0x95A6A9 and 0x95A6AA (the PC debug menu
+     flips the same three bytes). No hook and no guest call: a row writes
+     its byte and that is all. Writes go through guest_write_byte below,
+     which is the ST8 macro from rt.h, the same guest-memory access the
+     warp handler reads with (LD8/LD32): RC_P translates the guest VA to
+     the host pointer. The rows' cur mirrors the bytes, refreshed when
+     the tab opens, never the other way around.
+   - Time of Day calls the game's own us_lighting_switch_time_of_day
+     (0x408790). Its recompiled body reads one int argument from the
+     stack ([esp + 0x10] after its three-push SEH prologue, i.e. the
+     first cdecl stack argument), range-checks it to 0..3 and stores it
+     at 0x91E000, so it fits guest_call as-is, the same shape as the
+     warp's teleport call. Left/Right cycle with wrap, mod 4, like the
+     debug menu's own handler; Confirm cycles forward. The current value
+     is the dword at 0x91E000. Like the warp, the call waits for the
+     world: with no world loaded there is no city lighting to switch. */
+#define CHEAT_GOD_BASE   0x0095A6A8u  /* +0 God, +1 Mega, +2 Ultra */
+#define CHEAT_TOD_FN     0x00408790u  /* us_lighting_switch_time_of_day */
+#define CHEAT_TOD_VALUE  0x0091E000u  /* current time of day, 0..3 */
+
+static void guest_write_byte(uint32_t va, uint8_t v) { ST8(va, v); }
+
+static void cheats_refresh(void) {
+    for (int i = 0; i < 3; i++)
+        s_cheats_rows[i].cur = LD8(CHEAT_GOD_BASE + (uint32_t)i) ? 1 : 0;
+    uint32_t tod = LD32(CHEAT_TOD_VALUE);
+    s_cheats_rows[3].cur = tod < 4 ? (int)tod : 0;
+}
+
+static void cheats_set_god(int idx, int on) {
+    guest_write_byte(CHEAT_GOD_BASE + (uint32_t)idx, (uint8_t)(on ? 1 : 0));
+    s_cheats_rows[idx].cur = on ? 1 : 0;
+    vlog("cheats: %s %s\n", s_cheats_rows[idx].name, on ? "on" : "off");
+}
+
+static void cheats_cycle_tod(int dir) {
+    if (!LD32(WARP_WORLD_PTR)) {
+        vlog("cheats: time of day not switched, world is null\n");
+        set_status("Time of Day: world not ready yet", 3000);
+        return;
+    }
+    uint32_t cur = LD32(CHEAT_TOD_VALUE) & 3u;
+    uint32_t next = (cur + (dir < 0 ? 3u : 1u)) & 3u;
+    uint32_t args[1] = { next };
+    guest_call(CHEAT_TOD_FN, 1, args);
+    /* The native stores the new value at 0x91E000 itself; read it back
+       so the row mirrors guest memory. */
+    uint32_t now = LD32(CHEAT_TOD_VALUE);
+    s_cheats_rows[3].cur = now < 4 ? (int)now : 0;
+    vlog("cheats: time of day %u -> %u\n", cur, next);
+}
+
+/* One Left/Right step on a Cheats row. The god rows clamp like every
+   other row (change_value's rule); Time of Day wraps instead, so it
+   never goes through change_value. */
+static void cheats_step(int midx, int dir) {
+    if (midx < 3) {
+        int nv = s_cheats_rows[midx].cur + dir;
+        if (nv < 0) nv = 0;
+        if (nv > 1) nv = 1;
+        if (nv != s_cheats_rows[midx].cur) cheats_set_god(midx, nv);
+    } else {
+        cheats_cycle_tod(dir);
+    }
+}
+
 void options_menu_update(uint64_t kDown, uint64_t kHeld, int32_t lx, int32_t ly) {
     (void)lx;
     (void)ly;
@@ -946,7 +1041,13 @@ void options_menu_update(uint64_t kDown, uint64_t kHeld, int32_t lx, int32_t ly)
     MenuRow* r = &s_tab_rows[g_tab][midx];
 
     int hstep = repeat_axis(kDown, kHeld, BTN_LEFT, BTN_RIGHT, &s_hdir, &s_hnext, now, &rep);
-    if (hstep) change_value(r, midx, hstep);
+    if (hstep) {
+        /* Cheats rows act on guest memory, not on the settings model:
+           the god bytes are written as the value steps, and Time of Day
+           wraps and calls the game, so neither goes through change_value. */
+        if (g_tab == TAB_CHEATS) cheats_step(midx, hstep);
+        else change_value(r, midx, hstep);
+    }
     if (!(kHeld & (BTN_LEFT | BTN_RIGHT))) apply_pending_clocks();
 
     /* Actions fire on Confirm only. D-pad Right / stick-right used to fire
@@ -989,6 +1090,12 @@ void options_menu_update(uint64_t kDown, uint64_t kHeld, int32_t lx, int32_t ly)
         snprintf(s_test_line, sizeof s_test_line,
                  "PRESS {%c} TO JUMP - {Y} TO PUNCH - {X} TO KICK", confirm_letter());
         set_status(s_test_line, 10000);
+    } else if (g_tab == TAB_CHEATS && midx < 3) {
+        /* Confirm toggles a god row outright (the generic step would
+           only ever step it on, clamped at the top). */
+        cheats_set_god(midx, !s_cheats_rows[midx].cur);
+    } else if (g_tab == TAB_CHEATS && midx == 3) {
+        cheats_cycle_tod(+1);
     } else {
         change_value(r, midx, +1);
         apply_pending_clocks();  /* a Confirm step is a single press: apply now */
