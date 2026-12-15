@@ -9,6 +9,7 @@
 #include <stdarg.h>
 #include <pthread.h>
 #include <string.h>
+#include <math.h>
 #include "menu_font.h"
 #include "usm_switch.h"
 /* Generated every build by switch/build_info.cmake: USM_BUILD_SHA and
@@ -45,7 +46,9 @@ static MenuRow s_graphics_rows[] = {
     /* Was "Rescaling / Sharpening" with Bilinear / Bicubic Sharp / FSR 1.0 (EASU+RCAS) / FSR Ultra Sharp: there is
        no upscaler and no FSR, only a 5-tap contrast-adaptive sharpen at window resolution (gl.c apply_sharpen),
        and options 1 and 3 were the same strength. Same indices, so saved sharpen= values keep their meaning. */
-    {"Sharpening", 0, 4, {"Off", "Light", "Strong", "Stronger"}, "Sharpens the final image. No upscaling: lower resolutions are scaled up as they are"}
+    {"Sharpening", 0, 4, {"Off", "Light", "Strong", "Stronger"}, "Sharpens the final image. No upscaling: lower resolutions are scaled up as they are"},
+    /* [6] this overlay's own look, drawn at once (no restart). Appended so indices 0..5 never move; saved as menu_look=. */
+    {"Menu look", 0, 2, {"Classic", "Comic"}, "How this overlay looks. Comic inks it like a comic panel, with a web behind the list"}
 };
 
 static MenuRow s_controls_rows[] = {
@@ -146,6 +149,7 @@ static MenuRow* s_tab_rows[NUM_TABS] = {
 #define HDR_SESSION  -11
 #define HDR_RUNTIME  -12
 #define HDR_WARP     -13
+#define HDR_OVERLAY  -14
 
 static const char* header_name(int h) {
     switch (h) {
@@ -162,6 +166,7 @@ static const char* header_name(int h) {
         case HDR_SESSION:  return "SESSION";
         case HDR_RUNTIME:  return "RUNTIME";
         case HDR_WARP:     return "WARP";
+        case HDR_OVERLAY:  return "OVERLAY";
         default: return "";
     }
 }
@@ -171,6 +176,7 @@ static const char* header_name(int h) {
 static const int8_t s_graphics_view[] = {
     HDR_PICTURE, 3, 4, 5,
     HDR_CITY, 0,
+    HDR_OVERLAY, 6,
 };
 static const int8_t s_controls_view[] = {
     HDR_MOVEMENT, 14,
@@ -480,6 +486,7 @@ static void reset_defaults(void) {
     s_graphics_rows[3].cur = 0; /* Native 720p */
     s_graphics_rows[4].cur = 0; /* FXAA Off */
     s_graphics_rows[5].cur = 0; /* Bilinear */
+    s_graphics_rows[6].cur = 0; /* Classic look */
 
     s_controls_rows[0].cur = 2; /* 1.0x (Normal) */
     s_controls_rows[1].cur = 0; /* Off (B: Jump, A: Action) */
@@ -532,9 +539,9 @@ static int save_settings(void) {
         vlog("options: cannot open %s for writing\n", tmp);
         return 0;
     }
-    fprintf(f, "[graphics]\nview_dist=%d\nfog=%d\nparticles=%d\nres=%d\nfxaa=%d\nsharpen=%d\n\n",
+    fprintf(f, "[graphics]\nview_dist=%d\nfog=%d\nparticles=%d\nres=%d\nfxaa=%d\nsharpen=%d\nmenu_look=%d\n\n",
             s_graphics_rows[0].cur, s_graphics_rows[1].cur, s_graphics_rows[2].cur, s_graphics_rows[3].cur,
-            s_graphics_rows[4].cur, s_graphics_rows[5].cur);
+            s_graphics_rows[4].cur, s_graphics_rows[5].cur, s_graphics_rows[6].cur);
     fprintf(f, "[controls]\nsens=%d\nswap_ab=%d\n\n",
             s_controls_rows[0].cur, s_controls_rows[1].cur);
     fprintf(f, "[performance]\nfps_cap=%d\nframe_gen=%d\nvsync=%d\nshow_fps=%d\ngpu_profile=%d\ncpu_clock=%d\ndensity2=%d\n\n",
@@ -573,6 +580,8 @@ static void load_settings(void) {
             if (v >= 0 && v < s_graphics_rows[4].num_opts) s_graphics_rows[4].cur = v;
         } else if (sscanf(line, "sharpen=%d", &v) == 1) {
             if (v >= 0 && v < s_graphics_rows[5].num_opts) s_graphics_rows[5].cur = v;
+        } else if (sscanf(line, "menu_look=%d", &v) == 1) {  /* new key: older files simply lack it and keep Classic */
+            if (v >= 0 && v < s_graphics_rows[6].num_opts) s_graphics_rows[6].cur = v;
         } else if (sscanf(line, "sens=%d", &v) == 1) {
             if (v >= 0 && v < s_controls_rows[0].num_opts) s_controls_rows[0].cur = v;
         } else if (sscanf(line, "swap_ab=%d", &v) == 1) {
@@ -1153,6 +1162,34 @@ static void draw_rect(float x, float y, float w, float h, float r, float g, floa
     add_quad(x, y, x + w, y + h, 0, 0, 1, 1, r, g, b, a);
 }
 
+/* Comic look helpers: one solid triangle, and a line of width w (a quad along the segment). Solid pass (mode 0) only. */
+static void add_tri(float x0, float y0, float x1, float y1, float x2, float y2, float r, float g, float b, float a) {
+    if (s_vert_count + 3 > 4096) return;
+    MenuVert* v = &s_verts[s_vert_count];
+    v[0] = (MenuVert){x0, y0, 0, 0, r, g, b, a};
+    v[1] = (MenuVert){x1, y1, 0, 0, r, g, b, a};
+    v[2] = (MenuVert){x2, y2, 0, 0, r, g, b, a};
+    s_vert_count += 3;
+}
+/* The segment is first clipped to the box (Liang-Barsky), so the web never paints over the game outside the panel. */
+static void add_line_clipped(float x0, float y0, float x1, float y1, float w, float bx0, float by0, float bx1, float by1,
+                             float r, float g, float b, float a) {
+    float t0 = 0.0f, t1 = 1.0f, dx = x1 - x0, dy = y1 - y0;
+    const float p[4] = {-dx, dx, -dy, dy}, q[4] = {x0 - bx0, bx1 - x0, y0 - by0, by1 - y0};
+    for (int i = 0; i < 4; i++) {
+        if (p[i] == 0.0f) { if (q[i] < 0.0f) return; continue; }
+        float t = q[i] / p[i];
+        if (p[i] < 0.0f) { if (t > t1) return; if (t > t0) t0 = t; }
+        else             { if (t < t0) return; if (t < t1) t1 = t; }
+    }
+    float ax = x0 + t0 * dx, ay = y0 + t0 * dy, ex = x0 + t1 * dx, ey = y0 + t1 * dy;
+    float len = sqrtf(dx * dx + dy * dy);
+    if (len < 0.001f) return;
+    float nx = -dy / len * w * 0.5f, ny = dx / len * w * 0.5f;
+    add_tri(ax + nx, ay + ny, ex + nx, ey + ny, ax - nx, ay - ny, r, g, b, a);
+    add_tri(ex + nx, ey + ny, ex - nx, ey - ny, ax - nx, ay - ny, r, g, b, a);
+}
+
 /* Fake italic: the top verts shift +shear in x, the bottom verts stay, so the
    glyph leans right. Advance widths are unchanged, so text_width() still
    matches. shear 0 is upright text. */
@@ -1331,6 +1368,38 @@ static float centre_y(float top, float h, float s) { return top + (h - (float)ME
 
 static float s_fps = 30.0f;  /* presented frames per second, for the counter and the Debug rows */
 
+/* Comic look (Graphics > Menu look). The game tells its story in inked comic-book panels with caption boxes, so the
+   overlay borrows that: a black ink keyline round the panel with an offset maroon print shadow, section names in
+   yellow caption boxes, help in a speech bubble. The web behind the list was Brandon's ask. Everything is drawn
+   from shapes and the existing font: nothing comes from the game files. */
+#define COL_INK   0.0f, 0.0f, 0.0f
+#define COL_PAPER 0.97f, 0.96f, 0.91f
+static int comic_look(void) { return s_graphics_rows[6].cur == 1; }
+
+/* A spider web anchored at (ax, ay), spreading down-left: radial spokes, and rings that sag a little toward the
+   anchor between spokes, as a real web does. Faint, so the rows on top stay the thing you read. */
+static void draw_web(float ax, float ay, float bx0, float by0, float bx1, float by1) {
+    enum { SPOKES = 13, RINGS = 10 };
+    const float a0 = 1.5708f, a1 = 3.1416f, w = 1.5f, al = 0.10f;
+    float ca[SPOKES], sa[SPOKES];
+    for (int i = 0; i < SPOKES; i++) {
+        float t = a0 + (a1 - a0) * (float)i / (SPOKES - 1);
+        ca[i] = cosf(t); sa[i] = sinf(t);
+        add_line_clipped(ax, ay, ax + ca[i] * 1400.0f, ay + sa[i] * 1400.0f, w, bx0, by0, bx1, by1, 1, 1, 1, al);
+    }
+    for (int k = 1; k <= RINGS; k++) {
+        float rad = 60.0f * powf((float)k, 1.25f);
+        for (int i = 0; i + 1 < SPOKES; i++) {
+            float x0 = ax + ca[i] * rad, y0 = ay + sa[i] * rad, x1 = ax + ca[i + 1] * rad, y1 = ay + sa[i + 1] * rad;
+            float mx = (x0 + x1) * 0.5f, my = (y0 + y1) * 0.5f;
+            float sag = 0.04f;  /* pull the midpoint toward the anchor */
+            mx += (ax - mx) * sag; my += (ay - my) * sag;
+            add_line_clipped(x0, y0, mx, my, w, bx0, by0, bx1, by1, 1, 1, 1, al);
+            add_line_clipped(mx, my, x1, y1, w, bx0, by0, bx1, by1, 1, 1, 1, al);
+        }
+    }
+}
+
 void options_menu_render(uint32_t screen_w, uint32_t screen_h) {
     static uint64_t last_time = 0;
     static int frames = 0;
@@ -1421,10 +1490,18 @@ void options_menu_render(uint32_t screen_w, uint32_t screen_h) {
     /* ---- Solid shapes pass (mode 0). Every rect that is not a section
        banner is queued here, before any text: the vertex buffer is shared
        and a mode-0 flush would draw pending glyph quads as solid bars. ---- */
+    const int comic = comic_look();
+    if (comic) {  /* the comic panel: maroon print shadow offset down-right, then a 5 px ink keyline */
+        draw_rect(70.0f, 50.0f, sw - 120.0f, panel_bot - 40.0f, COL_MAROON, 1.0f);
+        draw_rect(55.0f, 35.0f, sw - 110.0f, panel_bot - 30.0f, COL_INK, 1.0f);
+    }
     draw_rect(60.0f, 40.0f, sw - 120.0f, panel_bot - 40.0f, COL_PANEL, 1.0f);
+    if (comic) draw_web(sw - 60.0f, 94.0f, 60.0f, 94.0f, sw - 60.0f, panel_bot - FOOTER_H);
     draw_rect(60.0f, 40.0f, sw - 120.0f, 54.0f, COL_MAROON, 1.0f);                     /* tab bar */
+    if (comic) draw_rect(60.0f, 94.0f, sw - 120.0f, 4.0f, COL_INK, 1.0f);              /* ink rule under the tabs */
     draw_rect(tab_tx[g_tab], 86.0f, text_width(kTabNames[g_tab], tab_scale[g_tab]), 3.0f, COL_YELLOW, 1.0f);
     float hl_top = ROW_ZONE_TOP + (g_row - scroll_top) * ROW_PITCH;
+    if (comic) draw_rect(72.0f, hl_top - 3.0f, row_w + 6.0f, ROW_RECT_H + 6.0f, COL_INK, 1.0f);  /* inked active row */
     draw_rect(75.0f, hl_top, row_w, ROW_RECT_H, COL_MAROON, 1.0f);                     /* active row */
     if (count > max_vis) {                                                             /* scrollbar */
         float track_h = max_vis * ROW_PITCH - ROW_GAP;
@@ -1433,6 +1510,12 @@ void options_menu_render(uint32_t screen_w, uint32_t screen_h) {
         draw_rect(1208.0f, ROW_ZONE_TOP, 4.0f, track_h, 0.25f, 0.25f, 0.25f, 1.0f);
         draw_rect(1208.0f, thumb_y, 4.0f, thumb_h, COL_YELLOW, 1.0f);
     }
+    if (comic) {  /* help as a speech bubble: ink outline, paper face, a tail pointing up at the list */
+        draw_rect(72.0f, HELP_Y - 3.0f, row_w + 6.0f, HELP_H + 6.0f, COL_INK, 1.0f);
+        add_tri(120.0f, HELP_Y - 2.0f, 168.0f, HELP_Y - 2.0f, 128.0f, HELP_Y - 16.0f, COL_INK, 1.0f);
+        draw_rect(75.0f, HELP_Y, row_w, HELP_H, COL_PAPER, 1.0f);
+        add_tri(125.0f, HELP_Y + 1.0f, 160.0f, HELP_Y + 1.0f, 130.0f, HELP_Y - 10.0f, COL_PAPER, 1.0f);
+    } else
     draw_rect(75.0f, HELP_Y, row_w, HELP_H, 0.06f, 0.10f, 0.07f, 1.0f);              /* help box */
     draw_rect(60.0f, panel_bot - FOOTER_H, sw - 120.0f, FOOTER_H, COL_MAROON, 1.0f);   /* footer bar */
     flush_verts(0);
@@ -1453,10 +1536,19 @@ void options_menu_render(uint32_t screen_w, uint32_t screen_h) {
             /* Section header: maroon banner, yellow italic title. Flush
                pending text (mode 1) BEFORE the banner rect -- see above. */
             flush_verts(1);
+            if (comic) {  /* a yellow caption box, inked, sized to its words, black italic lettering */
+                float cw = text_width(header_name(entry), HEADER_SCALE) + 40.0f;
+                draw_rect(72.0f, top - 1.0f, cw + 6.0f, ROW_RECT_H + 2.0f, COL_INK, 1.0f);
+                draw_rect(75.0f, top + 2.0f, cw, ROW_RECT_H - 4.0f, COL_YELLOW, 1.0f);
+                flush_verts(0);
+                draw_text_shear(92.0f, centre_y(top, ROW_RECT_H, HEADER_SCALE), HEADER_SCALE, header_name(entry), COL_INK, 1.0f,
+                                ITALIC_SHEAR * HEADER_SCALE);
+            } else {
             draw_rect(75.0f, top, row_w, ROW_RECT_H, COL_MAROON, 1.0f);
             flush_verts(0);
             draw_text_title(90.0f, centre_y(top, ROW_RECT_H, HEADER_SCALE), HEADER_SCALE,
                             header_name(entry), COL_YELLOW, 1.0f);
+            }
             flush_verts(1);
             continue;
         }
@@ -1528,11 +1620,11 @@ void options_menu_render(uint32_t screen_w, uint32_t screen_h) {
        prompts sample) replaces the help text while it is showing. */
     float help_y = centre_y(HELP_Y, HELP_H, 0.85f);
     if (s_status_msg && now_ns() < s_status_until) {
-        draw_text(90.0f, help_y, 0.85f, s_status_msg, 0.3f, 1.0f, 0.4f, 1.0f);
+        draw_text(90.0f, help_y, 0.85f, s_status_msg, comic ? 0.05f : 0.3f, comic ? 0.45f : 1.0f, comic ? 0.12f : 0.4f, 1.0f);
     } else {
         int help_entry = view[g_row];
         if (help_entry >= 0 && rows[help_entry].help)
-            draw_text(90.0f, help_y, 0.85f, rows[help_entry].help, 0.85f, 0.90f, 0.95f, 1.0f);
+            draw_text(90.0f, help_y, 0.85f, rows[help_entry].help, comic ? 0.08f : 0.85f, comic ? 0.06f : 0.90f, comic ? 0.05f : 0.95f, 1.0f);
     }
 
     /* Footer on the maroon bar, built live from the Confirm/Back buttons;

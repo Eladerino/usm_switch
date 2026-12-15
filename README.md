@@ -30,10 +30,10 @@ Note: choosing the 40 FPS frame-rate cap also enables Frame Generation, the game
 - **High-Definition Rendering (720p / 1080p)**: Native 1280x720 internal rendering for crisp handheld play, with optional 1920x1080 mode for docked play.
 - **Framerate Targets & Overclocking Profiles**: Configurable frame rate caps (20 / 30 / 40 FPS) with integrated official Nintendo GPU performance profiles (Stock 307 MHz / Boost 384 MHz / High 460 MHz) and CPU clocks (Stock 1020 MHz / Boost 1224 MHz / High 1581 MHz / Max 1785 MHz via `clkrst`), automatically restored to stock on exit.
 - **SwitchWaker In-Game Overlay Menu**: Accessible at any moment during gameplay by pressing **Minus (`-`)**. Grouped tabs in the game's comic palette (maroon banners, yellow titles, orange values), with real Switch button icons in the Controller Map:
-  - **Graphics**: View Distance, Manhattan Fog, Particle Detail, Resolution Mode (720p Crisp / 1080p Docked / 544p / 480p).
+  - **Graphics**: Resolution Mode (720p Crisp / 1080p Docked / 544p / 480p), Anti-Aliasing (FXAA), Sharpening, View Distance, and Menu look: Classic, or Comic, which inks the overlay like a comic panel with yellow caption boxes, a speech-bubble help line and a web behind the list (changes at once, saved as `menu_look`).
   - **Controls**: Camera Stick Sensitivity, Swap A/B buttons, plus a complete controller button mapping table (Swap-aware; camera invert lives in the game's own Options menu).
   - **Performance**: Frame rate cap (20 / 30 / 40 FPS), Frame Generation toggle (Experimental), VSync, On-Screen FPS Counter, GPU Performance Profile, CPU Overclock, Traffic & Pedestrian Density.
-  - **QoL**: Skip intro movies, Fast map pause.
+  - **QoL**: Skip intro movies and Fast map pause are shown as not on Switch yet (they had no effect, so they are hidden until they work).
   - **System**: Save settings to SD, Reset all settings (deletes `settings.ini`, `registry.txt` and `resolution.txt`), Quit Game, plus a read-only Session section showing the build commit, selected clocks, and settings file.
   - **Debug**: Session logging (`log.txt`), Test prompts (shows the button prompts with real icons), live FPS / frame-time rows.
   The overlay also shows the build commit on the System tab, applies GPU/CPU clock changes when you release the button (not on every step), and requires Confirm twice within 2 seconds for Quit and Reset.
