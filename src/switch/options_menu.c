@@ -1526,10 +1526,10 @@ static void short_value(const char* opt, int res, char* out, size_t n) {
     out[k] = 0;
 }
 
-#define C_ROW_TOP   150.0f
+#define C_ROW_TOP   142.0f
 #define C_ROW_BOT   506.0f   /* the speech bubble's tail starts below this */
-#define C_ROW_H      50.0f
-#define C_HDR_H      46.0f
+#define C_ROW_H      47.0f
+#define C_HDR_H      43.0f   /* pitch fits all of Graphics above the bubble; longer tabs still scroll */
 
 static void render_comic(float sw, float sh) {
     s_ck = sh / 720.0f;
