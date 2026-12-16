@@ -173,7 +173,14 @@ int gformat(char* out, uint32_t n, const char* fmt, uint32_t ap) {
 #undef PUT
 }
 
-void map_path(const char* game, char* out, unsigned n) {
+void map_path(const char* game, char* out, unsigned n) { map_path_intent(game, out, n, MAP_WRITE); }
+
+void map_path_intent(const char* game, char* out, unsigned n, MapIntent intent) {
+    /* Read-only mods overlay first, and only for a read or stat of an
+       indexed Data/ file: a hit also skips the romfs case walk and both
+       stats below. Write and enumerate intent, a miss, and everything
+       outside Data/ keep the routing below exactly as it was. */
+    if (game && mods_override(game, intent, out, n)) return;
     if (!game) {
         if (n) out[0] = 0;
         return;

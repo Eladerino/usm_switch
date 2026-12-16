@@ -5,6 +5,7 @@
 
 #include "usm_switch.h"
 #include "switch_util.h"
+#include "draw_distance.h"
 
 #define S(i) ((char*)H(ARG(i)))
 
@@ -88,15 +89,16 @@ static void reg_defaults(void) {
     }
     /* ux0:data/usm/language.txt (the Settings menu): 0 English .. 4 Italian, the game's own Settings\Language, read at
        start: its text comes from Data/usm_lt<letter>.usm, which only that language's PC install has. Missing: English */
+    file_recover(USM_DIR "language.txt");  /* the overlay Language row writes it crash-safe; promote a lone .tmp */
     FILE* lf = fopen(USM_DIR "language.txt", "r");
     if (lf) {
         int n = 0;
         if (fscanf(lf, "%d", &n) != 1 || n < 0 || n > 4) n = 0;
         fclose(lf);
-        char file[96];
+        char file[512]; /* a mod path is longer than the old 96 */
         char raw[96];
         snprintf(raw, sizeof raw, "Data/usm_lt%c.usm", "efgsi"[n]);
-        map_path(raw, file, sizeof file);
+        map_path_intent(raw, file, sizeof file, MAP_READ);
         if (!(lf = fopen(file, "r"))) vlog("language: %s is missing, using English\n", file), n = 0;
         else fclose(lf);
         static const char* path = "HKCU\\Software\\Activision\\Ultimate Spider-Man\\Settings\\Language";
@@ -124,7 +126,9 @@ static void reg_defaults(void) {
         fclose(rf);
     }
     /* the game's own far clip: Settings\Distance D ends its fog at 100 + 19 D (D 1: 119 m), anything past that is not drawn. A
-       longer distance.txt gets a D reaching past it, so our fog hides the edge; 0 (no fog) turns the clip off */
+       longer distance.txt gets a D reaching past it, so our fog hides the edge; 0 (no fog) turns the clip off. The overlay
+       writes distance.txt when settings are saved (draw_distance.h); a manual file lasts only until the next overlay save */
+    file_recover(USM_DIR "distance.txt");
     FILE* df = fopen(USM_DIR "distance.txt", "r");
     float view = 120;
     if (df) {
@@ -132,10 +136,17 @@ static void reg_defaults(void) {
         fclose(df);
     }
     if (getenv("VPC_FAR")) view = (float)atof(getenv("VPC_FAR"));  /* vpc tests */
+    view = draw_distance_sanitize(view);  /* NaN back to the default, never clip-off by accident */
+    int clip_on = draw_distance_clip_on(view);
+    int guest_d = draw_distance_guest_d(view);  /* clamped 1..255 before the byte store */
     RegVal* clip = reg_find("HKCU\\Software\\Activision\\Ultimate Spider-Man\\Settings\\DistanceClipping");
     RegVal* dist = reg_find("HKCU\\Software\\Activision\\Ultimate Spider-Man\\Settings\\Distance");
-    if (clip) clip->data[0] = view > 0;
-    if (dist) dist->data[0] = view > 120 ? (uint8_t)((view * 1.25f - 100) / 19 + 1) : 1;
+    /* Normalised DWORDs: stale upper bytes or a malformed registry size must
+       not turn a clamped D into a huge guest value. */
+    if (clip) clip->type = 4, clip->size = 4, memset(clip->data, 0, 4), clip->data[0] = (uint8_t)clip_on;
+    if (dist) dist->type = 4, dist->size = 4, memset(dist->data, 0, 4), dist->data[0] = (uint8_t)guest_d;
+    vlog("distance.txt: %.1f m, Distance D %d, clip %s, guest clip end %d m\n",
+         view, guest_d, clip_on ? "on" : "off", draw_distance_guest_clip_end(guest_d));
     /* pad bindings (the 3rd slot of each action, code | 3 << 16) for the actions USM.exe leaves without one, so the
        Switch gamepad drives all actions:
        Button 1 (0x15): Jump

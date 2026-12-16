@@ -181,7 +181,7 @@ static void bsearch_(Ctx* c);
 /* ---- files: a guest FILE* is the host FILE* (the game only passes it back to these) ---- */
 static void fopen_(Ctx* c) {
     char p[512];
-    map_path(S(0), p, sizeof p);
+    map_path_intent(S(0), p, sizeof p, mods_fopen_intent(S(1)));
     FILE* f = fopen(p, S(1));
     if (!f) vlog("fopen %s (%s) failed\n", p, S(1));
     c->eax = G(f);
@@ -351,12 +351,12 @@ static void sscanf_(Ctx* c) {
 static void _getcwd(Ctx* c) { strncpy(S(0), GAME_CWD, ARG(1)); c->eax = ARG(0); }
 static void _mkdir_(Ctx* c) {
     char p[512];
-    map_path(S(0), p, sizeof p);
+    map_path_intent(S(0), p, sizeof p, MAP_WRITE);
     c->eax = (uint32_t)mkdir(p, 0777);
 }
 static void remove_(Ctx* c) {
     char p[512];
-    map_path(S(0), p, sizeof p);
+    map_path_intent(S(0), p, sizeof p, MAP_WRITE);
     c->eax = (uint32_t)remove(p);
 }
 

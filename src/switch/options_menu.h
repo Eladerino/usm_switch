@@ -27,6 +27,7 @@ int options_get_wireframe(void);
 int options_get_log(void);  /* Debug "Write session log.txt" row; log_on() also honours sdmc:/switch/usm/debug.txt */
 int options_get_swap_ab(void);
 float options_get_sensitivity(void);
+int options_get_skip_startup_logos(void);  /* QoL row, latched when settings load: next boot, safe before GL init */
 
 /* Graphics post-processing and frame generation */
 int options_get_frame_gen(void);

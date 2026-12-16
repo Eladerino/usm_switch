@@ -17,6 +17,7 @@
 
 #include "d3d9.h"
 #include "d3d_cg.h"
+#include "draw_census.h"
 #include "glyphs.h"
 #include "options_menu.h"
 #include "usm_switch.h"
@@ -330,6 +331,36 @@ static void report(const char* fmt, ...) {
     vfprintf(g_report, fmt, ap);
     va_end(ap);
 }
+/* Draw census (draw_census.h), inside the dump report only: dump.txt is the
+   switch, so a normal boot pays one branch in draw_ and writes nothing. It
+   answers what the plain report cannot: per-draw class, ordinal, the bounds
+   of every vertex actually drawn (the report prints the first four vertices
+   of the buffer, indexed or not), UV bounds, and one clip-constant sample per
+   shader/view/scissor. Draws the recording side culled (too_far, the early
+   cull) never reach draw_ and are NOT in here; a culling census needs the
+   recording side and is a separate instrument. */
+static int g_census_on;
+static uint32_t g_census_frames, g_census_ordinal, g_census_detail, g_census_trunc, g_census_n[CENSUS_N];
+static struct { uint32_t vs, vpw, vph; int cls; int32_t sc[4]; } g_census_seen[CENSUS_MAX_VS_SAMPLES];
+static int g_census_seen_n;
+static void census_summary(void) {
+    if (!g_census_on) return;
+    report("census-summary draws %u detailed %u truncated %u samples %d", g_census_ordinal, g_census_detail,
+           g_census_trunc, g_census_seen_n);
+    for (int i = 0; i < CENSUS_N; i++) report(" %s %u", census_name(i), g_census_n[i]);
+    report("\n");
+    g_census_on = 0;
+}
+static void census_begin(uint32_t frame) {
+    g_census_ordinal = g_census_detail = g_census_trunc = 0;
+    g_census_seen_n = 0;
+    memset(g_census_n, 0, sizeof g_census_n);
+    g_census_on = g_census_frames < CENSUS_MAX_FRAMES;
+    if (!g_census_on) { report("census off: %d frames this boot already (cap)\n", CENSUS_MAX_FRAMES); return; }
+    g_census_frames++;
+    report("census v1 frame %u bb %ux%u cutscene %d world_fog %d caps detail %d scan %d frames %d\n",
+           frame, bb_w, bb_h, g_cutscene, g_world_fog, CENSUS_MAX_DETAIL, CENSUS_MAX_SCAN, CENSUS_MAX_FRAMES);
+}
 static void write_bmp(const char* path, uint32_t w, uint32_t hh) {
     static uint8_t px[1024 * 1024 * 4];
     if (w * hh > 1024 * 1024) return;
@@ -354,9 +385,10 @@ static void dump_frame(void) {
     char path[256];
     g_frame++;
     if (g_report) {
+        census_summary();
         fclose(g_report), g_report = NULL;
         snprintf(path, sizeof path, USM_DIR "frames/f%05u.bmp", g_frame - 1);
-        write_bmp(path, 960, 544);
+        write_bmp(path, SWITCH_SCREEN_W, SWITCH_SCREEN_H);  /* was 960x544, the Vita screen: a crop of ours */
         if (g_last_rt && g_last_rt->fbo) {  /* and the last texture target drawn into, as GL holds it (bottom up) */
             glBindFramebuffer(GL_FRAMEBUFFER, g_last_rt->fbo);
             snprintf(path, sizeof path, USM_DIR "frames/f%05u_rt.bmp", g_frame - 1);
@@ -371,6 +403,7 @@ static void dump_frame(void) {
         next = now + (uint64_t)(g_dump_every * 1e6);
         snprintf(path, sizeof path, USM_DIR "frames/f%05u.txt", g_frame);
         g_report = fopen(path, "w");
+        if (g_report) census_begin(g_frame);
     }
 }
 
@@ -812,8 +845,9 @@ static int dxt_skip(void) {
     return v;
 }
 static int dxt_mips(const Res* r) { return dxt_skip() && r->fmt == FMT_DXT1 && r->levels > 1 && !r->cube && !(r->usage & 0x601); }
-/* draw distance (ux0:data/usm/distance.txt, view-depth units; 0 = everything, no fog): static world meshes wholly
-   beyond it are not drawn (gl_draw), and fog fades in over its last 25% so the edge does not show */
+/* draw distance (the overlay View distance row, read live; distance.txt is only the boot copy for the guest
+   clip, draw_distance.h): static world meshes wholly beyond it are not drawn (gl_draw), and fog fades in over
+   its last 25% so the edge does not show */
 static float far_dist(void) {
     return options_get_view_distance();
 }
@@ -1411,6 +1445,135 @@ uint64_t g_dt[5];  /* draw_'s sections, render thread (the report; every 8th dra
 static GLuint g_client_vbo = 0;
 static GLuint g_client_ibo = 0;
 
+/* Census detail for one draw (see census_begin). Render thread, dump frames
+   only. Every read is bounds-checked against the command or the buffer copy:
+   the plain report's first-four-vertices read is not, and a census that
+   crashes on the draw it was meant to explain is worse than none. A GPU
+   buffer whose host copy is gone, or indices outside the buffer, log as
+   pos=none rather than a guess. */
+static const uint8_t* census_stream(const DrawCmd* d, uint32_t cmd_size, uint32_t sn, uint32_t* stride, uint64_t* avail) {
+    if (d->client) {
+        if (!d->data[sn] || d->data[sn] >= cmd_size) return NULL;
+        *stride = d->stride[sn], *avail = cmd_size - d->data[sn];
+        return (const uint8_t*)d + d->data[sn];
+    }
+    Res* vb = st.vb[sn] ? res(st.vb[sn]) : NULL;
+    if (!vb || !vb->bits[0] || st.vboff[sn] >= vb->size) return NULL;
+    *stride = st.vbstride[sn], *avail = vb->size - st.vboff[sn];
+    return (const uint8_t*)vb->bits[0] + st.vboff[sn];
+}
+static int census_read(const DrawCmd* d, uint32_t cmd_size, const Elem* e, uint32_t v, int comp, float* out) {
+    uint32_t stride;
+    uint64_t avail;
+    const uint8_t* q = census_stream(d, cmd_size, e->stream & 15, &stride, &avail);
+    if (!q || !stride) return 0;
+    uint64_t o = (uint64_t)v * stride + e->off;
+    if (o + (uint64_t)comp * 4 > avail) return 0;
+    memcpy(out, q + o, (size_t)comp * 4);  /* streams need not be float-aligned */
+    return 1;
+}
+/* the vertex the i-th drawn index names; 0 when the index data is not readable */
+static int census_vertex(const DrawCmd* d, uint32_t cmd_size, int count, int i, uint32_t* v) {
+    if (d->idx < 0) { *v = (d->client ? 0 : d->base) + (uint32_t)i; return 1; }
+    uint32_t isz = d->idx32 ? 4 : 2;
+    const uint8_t* q;
+    if (d->client) {
+        if ((uint64_t)(uint32_t)d->idx + (uint64_t)count * isz > cmd_size) return 0;
+        q = (const uint8_t*)d + d->idx;
+    } else {
+        Res* ib = st.ib ? res(st.ib) : NULL;
+        if (!ib || !ib->bits[0] || (uint64_t)(uint32_t)d->idx + (uint64_t)count * isz > ib->size) return 0;
+        q = (const uint8_t*)ib->bits[0] + d->idx;
+    }
+    uint32_t x;
+    if (d->idx32) memcpy(&x, q + (size_t)i * 4, 4);
+    else { uint16_t h; memcpy(&h, q + (size_t)i * 2, 2); x = h; }
+    *v = (d->client ? 0 : d->base) + x;  /* client indices were rebased at record time */
+    return 1;
+}
+static void census_bounds_line(const char* tag, const CensusBounds* b) {
+    if (!b->n) { report(" %s=none", tag); return; }
+    report(" %s[%u]=", tag, b->n);
+    for (int i = 0; i < b->comp; i++) report("%s%.3f..%.3f", i ? "," : "", b->lo[i], b->hi[i]);
+    if (b->bad) report(" %s_bad=%u", tag, b->bad);
+}
+static void census_draw(const DrawCmd* d, uint32_t cmd_size, int count, const Elem* e, int ne, int rhw, uint32_t vs, int prog) {
+    uint32_t ord = g_census_ordinal++;
+    int32_t sc[4], vp[4] = {(int32_t)st.viewport[0], (int32_t)st.viewport[1], (int32_t)st.viewport[2], (int32_t)st.viewport[3]};
+    memcpy(sc, st.scissor, sizeof sc);
+    int cls = census_classify(rhw, to_backbuffer(), vs != 0, main_view(&st), st.rs[52] != 0,
+                              census_scissor_restrictive(st.rs[174] != 0, sc, vp));
+    g_census_n[cls]++;
+    /* one clip sample per shader, class, view and scissor: the same shader
+       draws the city and a comic panel with different constants */
+    int sample = 0, seen = 0;
+    for (int i = 0; i < g_census_seen_n; i++)
+        seen |= g_census_seen[i].vs == vs && g_census_seen[i].cls == cls && g_census_seen[i].vpw == st.viewport[2] &&
+                g_census_seen[i].vph == st.viewport[3] && !memcmp(g_census_seen[i].sc, sc, sizeof sc);
+    if (!seen && g_census_seen_n < CENSUS_MAX_VS_SAMPLES) {
+        sample = 1;
+        g_census_seen[g_census_seen_n].vs = vs, g_census_seen[g_census_seen_n].cls = cls;
+        g_census_seen[g_census_seen_n].vpw = st.viewport[2], g_census_seen[g_census_seen_n].vph = st.viewport[3];
+        memcpy(g_census_seen[g_census_seen_n].sc, sc, sizeof sc);
+        g_census_seen_n++;
+    }
+    if (!census_detailed(cls) && !sample) return;
+    if (g_census_detail >= CENSUS_MAX_DETAIL) { g_census_trunc++; return; }
+    g_census_detail++;
+
+    const Elem *pos = NULL, *uv = NULL;
+    for (int i = 0; i < ne; i++) {
+        if (!pos && (e[i].usage == 9 || e[i].usage == 0) && (e[i].type == 2 || e[i].type == 3)) pos = &e[i];
+        if (!uv && e[i].usage == 5 && e[i].index == 0 && e[i].type >= 1 && e[i].type <= 3) uv = &e[i];
+    }
+    CensusBounds pb = {0}, ub = {0};
+    int scan = count < CENSUS_MAX_SCAN ? count : CENSUS_MAX_SCAN, unread = 0;
+    for (int i = 0; i < scan; i++) {
+        uint32_t v;
+        float f[4];
+        if (!census_vertex(d, cmd_size, count, i, &v)) { unread = 1; break; }
+        if (pos && census_read(d, cmd_size, pos, v, pos->type == 3 ? 4 : 3, f))
+            census_bounds_add(&pb, f, pos->type == 3 ? 4 : 3);
+        if (uv && census_read(d, cmd_size, uv, v, 2, f)) census_bounds_add(&ub, f, 2);
+    }
+    report("census #%u %s prim %u n %u count %d %s to %s %x %ux%u bb %ux%u vp %d,%d %dx%d scissor %u %d,%d,%d,%d"
+           " stencil %u z %u/%u fog %u blend %u vs %08x ps %08x fvf %x decl %x prog %d icon %u cut %d worldfog %d%s%s",
+           ord, census_name(cls), d->prim, d->n, count, d->client ? "client" : "gpu", to_backbuffer() ? "bb" : "rt",
+           st.rt[0], g_bw, g_bh, bb_w, bb_h, vp[0], vp[1], vp[2], vp[3], st.rs[174], sc[0], sc[1], sc[2], sc[3],
+           st.rs[52], st.rs[7], st.rs[14], st.rs[28], st.rs[27], vs, st.ps, st.fvf, st.decl, prog, d->icon,
+           g_cutscene, g_world_fog, count > scan ? " scan_trunc" : "", unread ? " idx_unreadable" : "");
+    census_bounds_line("pos", &pb);
+    census_bounds_line("uv", &ub);
+    for (int i = 0; i < 4; i++) {
+        Res* r = st.tex[i] ? res(st.tex[i]) : NULL;
+        if (r) report(" t%d=%x %ux%u fmt %u usage %x lv %u%s", i, st.tex[i], r->w, r->h, r->fmt, r->usage, r->levels,
+                      r->fbo ? " rt" : "");
+    }
+    report("\n");
+    if (!sample) return;
+    if (vs) {
+        /* cg_wrow proves the clip-w register only; too_far already assumes the
+           x/y rows sit 3 and 2 below it, so all four are logged raw and the
+           reader checks that assumption instead of inheriting it */
+        int row = cg_wrow(obj_copy(vs, NULL));
+        report("census-clip #%u vs %08x wrow %d", ord, vs, row);
+        if (row >= 3 && row < 256)
+            for (int r = row - 3; r <= row; r++) {
+                float f[4];
+                memcpy(f, st.vsc[r], sizeof f);
+                report(" c%d=%.6g,%.6g,%.6g,%.6g", r, f[0], f[1], f[2], f[3]);
+            }
+        report("\n");
+    } else if (!rhw) {  /* fixed function: the guest's own view and projection */
+        report("census-clip #%u ffp", ord);
+        for (int t = 2; t <= 3; t++) {
+            report(" %s=", t == 2 ? "view" : "proj");
+            for (int i = 0; i < 16; i++) report("%s%.6g", i ? "," : "", st.transform[t][i]);
+        }
+        report("\n");
+    }
+}
+
 __attribute__((hot)) static void draw_(const DrawCmd* d, uint32_t cmd_size) {
     GLenum mode;
     int count = count_of(d->prim, d->n, &mode);
@@ -1554,6 +1717,7 @@ __attribute__((hot)) static void draw_(const DrawCmd* d, uint32_t cmd_size) {
                 break;
             }
         report("\n");
+        if (g_census_on) census_draw(d, cmd_size, count, e, ne, rhw, vs, p ? p->id : -1);
     }
     if (!p) return;
 #ifdef USM_DEBUG
@@ -1917,6 +2081,7 @@ void gl_present(void) {
     push(C_PRESENT, 0);
     flush();
     g_presents++;
+    texhash_present();
 }
 void gl_clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, float z, uint32_t stencil) {
     patch_state();
@@ -1961,6 +2126,7 @@ static void upload_level(Res* r, uint32_t b) {
     g_uploads++, g_upload_us += now_us() - t;
 }
 void gl_upload(Res* r, uint32_t level) {
+    if (level == 0) texhash_note(r, 0);  /* before the cap, and before the cube return so a cube is counted */
     if (r->cube || level >= 16 || !r->bits[level]) return;
     uint32_t b = base_of(r);
     if (level == b) upload_level(r, level);
@@ -2281,7 +2447,7 @@ void gl_draw(uint32_t prim, uint32_t n, const uint8_t* up, uint32_t up_stride, c
     for (int i = 0; i < 4; i++) {
         Res* r = m->tex[i] ? res(m->tex[i]) : NULL;
         if (r && !r->sent && !r->cube && r->bits[0] && !(r->usage & 1))  /* its capped level never came: full size */
-            upload_level(r, 0);
+            texhash_note(r, 1), upload_level(r, 0);  /* the instrument first: the drop below frees level 0 */
         if (r && r->sent && !r->dropped && !r->cube && r->pool == 1 && !(r->usage & 0x201)) res_drop_bits(r);
     }
     RT(3);

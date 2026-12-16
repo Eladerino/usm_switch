@@ -252,6 +252,14 @@ int main(int argc, char* argv[]) {
         mkdir("sdmc:/switch/usm/save/shadercache", 0777);
     }
 
+    /* Read-only mods overlay (mods_overlay.c): the index is built here,
+       after the save mount and before the guest thread, then immutable.
+       options_menu_init runs at GL init, far too late, so the settings.ini
+       mods= key is read directly, with load_settings' romfs fallback.
+       Default on; an absent sdmc:/switch/usm/mods is one failed opendir. */
+    file_recover(USM_DIR "settings.ini");
+    mods_init(mods_setting_enabled(USM_DIR "settings.ini", "romfs:/settings.ini"));
+
     g_image = memalign(0x10000, IMAGE_SIZE);
     vlog("usm_switch memory allocated (image at %p, main at %p)\n", g_image, (void*)&main);
     if (!g_image) {

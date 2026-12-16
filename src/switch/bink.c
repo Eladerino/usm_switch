@@ -18,6 +18,8 @@
 
 #include "usm_switch.h"
 #include "switch_util.h"
+#include "movie_name.h"
+#include "options_menu.h"  /* options_get_skip_startup_logos (boot-latched, safe before GL init) */
 
 #define S(i) ((char*)H(ARG(i)))
 
@@ -264,19 +266,24 @@ static void copy_picture(uint32_t dest, uint32_t pitch, uint32_t height) {
 
 /* ---- the game's Bink calls ---- */
 static void BinkOpen_(Ctx* c) {  /* (path, flags) */
-    const char *path = S(0), *b = path;
-    for (const char* p = path; *p; p++)
-        if (*p == '\\' || *p == '/') b = p + 1;
-    char base[96], dat[160];
-    snprintf(base, sizeof base, "%s", b);
-    char* dot = strrchr(base, '.');
-    if (dot) *dot = 0;
-    char raw[256];
-    snprintf(raw, sizeof raw, "Data/movies/pc/%s.dat", base);
-    map_path(raw, dat, sizeof dat);
+    const char* path = S(0);
+    char base[USM_MOVIE_STEM_MAX], dat[512]; /* a mod path is longer than the old 160 */
+    usm_movie_stem(path, base, sizeof base);  /* last component, one extension dropped (movie_name.h) */
     c->eax = 0;
     close_movie();
     g_shown = 0;
+    /* QoL "Skip startup logos": refuse only the four startup logo movies, with the same
+       eax = 0 a missing file gets, so the game takes its own open-failure skip path.
+       Story movies are never in the set, and the copyright screen is not claimed: no
+       movie name or mechanism for it has been identified. The setting is latched at
+       boot (options_menu.c), so this applies from the next boot after it is saved. */
+    if (usm_is_startup_logo_movie(path) && options_get_skip_startup_logos()) {
+        vlog("movie %s: startup logo, skipped (Skip startup logos on)\n", base);
+        return;
+    }
+    char raw[256];
+    snprintf(raw, sizeof raw, "Data/movies/pc/%s.dat", base);
+    map_path_intent(raw, dat, sizeof dat, MAP_READ);
     if (!open_movie(dat)) { vlog("movie %s: %s missing or not a Bink 1 movie, skipped\n", base, dat); return; }
     static uint32_t bink;
     if (!bink) bink = G(guest_alloc(64));

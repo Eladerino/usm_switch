@@ -67,7 +67,7 @@ target_link_libraries(usm_switch.elf PRIVATE
     -lnx
     -lEGL -lglapi -lglad
     -ldrm_nouveau
-    -lstdc++ -lpthread -lm
+    -lstdc++ -lpthread -lm -lz
 )
 
 # Linker specs: a copy of devkitPro's libnx switch.specs (see

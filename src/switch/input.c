@@ -8,6 +8,7 @@
 
 #include "com.h"
 #include "options_menu.h"
+#include "stick_response.h"
 #include "usm_switch.h"
 
 extern PadState pad;
@@ -159,7 +160,7 @@ static void poll(InputSnap* s) {
 
 static int dev_kind(Ctx* c) { return (int)LD32(ARG(0) + 8); }
 
-#define DEADZONE 3500
+#define DEADZONE STICK_DEADZONE  /* one band, both sticks (stick_response.h) */
 static int32_t axis(int v, int i) {
     /* v: -32768..32767. Inside +/- DEADZONE reads as centred; past it the rest of the travel is stretched back
        over the full range, so output ramps from 0 at the deadzone edge. Without the rescale the stick jumped
@@ -184,22 +185,20 @@ static void pad_state(uint32_t out, uint32_t cb) {
        game's own Options menu (Brandon's call, §3.4 fallback), so there is
        no overlay invert setting left to read. */
 
-    /* Stick sensitivity */
+    /* Camera stick sensitivity (stick_response.h): deadzone first, then the
+       multiplier, so the centred band is the same at every setting. Above
+       1.0x this reaches full deflection sooner; it cannot exceed the guest's
+       own maximum camera rate, which is not yet traced. The left stick keeps
+       axis() exactly as it was. */
     float sens = options_get_sensitivity();
-    if (sens != 1.0f) {
-        rx = (int)(rx * sens);
-        if (rx > 32767) rx = 32767; else if (rx < -32768) rx = -32768;
-        ry = (int)(ry * sens);
-        if (ry > 32767) ry = 32767; else if (ry < -32768) ry = -32768;
-    }
 
     int32_t a[6] = {
         axis(g_lstick.x, 0),
         axis(-g_lstick.y, 1),
-        axis(rx, 2),
+        stick_axis_value(stick_response(rx, sens), g_min[2], g_max[2]),
         axis(0, 3),
         axis(0, 4),
-        axis(-ry, 5)
+        stick_axis_value(stick_response(-ry, sens), g_min[5], g_max[5])
     };
     for (int i = 0; i < 6 && 4u * i + 4 <= cb; i++) ST32(out + 4 * i, (uint32_t)a[i]);
 

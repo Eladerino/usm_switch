@@ -66,8 +66,10 @@ static void SetLastError_(Ctx* c) { set_error(c, ARG(0)); }
 /* ---- files ---- */
 static void create_file(Ctx* c, const char* name) {
     char p[512];
-    map_path(name, p, sizeof p);
     uint32_t access = ARG(1), disp = ARG(4);
+    /* Intent before the path is mapped (mods_overlay.c): a write-capable
+       or creating open can never receive a mod file. */
+    map_path_intent(name, p, sizeof p, mods_create_file_intent(access, disp));
     int fl = (access & 0x40000000u) ? ((access & 0x80000000u) ? O_RDWR : O_WRONLY) : O_RDONLY;
     if (disp == 1) fl |= O_CREAT | O_EXCL;
     else if (disp == 2) fl |= O_CREAT | O_TRUNC;
@@ -109,7 +111,7 @@ static void SetFilePointerEx_(Ctx* c) {  /* (h, distance lo, distance hi, newpos
 }
 static void RemoveDirectoryA_(Ctx* c) {
     char p[512];
-    map_path(S(0), p, sizeof p);
+    map_path_intent(S(0), p, sizeof p, MAP_WRITE);
     c->eax = rmdir(p) == 0;
 }
 static void GetCurrentDirectoryA_(Ctx* c) {
@@ -155,7 +157,9 @@ static int find_next(Find* f, uint32_t out) {
 }
 static void find_first(Ctx* c, const char* pattern, uint32_t out) {
     char p[512];
-    map_path(pattern, p, sizeof p);
+    /* Version 1 lists the real directory: no merged enumeration, so a file
+       the game would only find by listing a folder cannot come from a mod. */
+    map_path_intent(pattern, p, sizeof p, MAP_ENUMERATE);
     char* slash = strrchr(p, '/');
     Find* f = guest_alloc(sizeof(Find));
     snprintf(f->pat, sizeof f->pat, "%s", slash ? slash + 1 : p);
@@ -348,7 +352,7 @@ static void SwitchToThread_(Ctx* c) { svcSleepThread(0 * 1000ull); c->eax = 1; }
 /* ---- profile (.ini) files: read for real, writes ignored ---- */
 static int ini_get(const char* file, const char* app, const char* key, char* out, unsigned n) {
     char p[512], line[512], sect[128] = "";
-    map_path(file, p, sizeof p);
+    map_path_intent(file, p, sizeof p, MAP_READ);
     FILE* f = fopen(p, "r");
     if (!f) return 0;
     int found = 0;
@@ -496,7 +500,9 @@ static void CloseHandle_(Ctx* c) {
 static void GetFileAttributesA_(Ctx* c) {
     char p[512];
     struct stat st;
-    map_path(S(0), p, sizeof p);
+    /* Read intent, or the game could be told a modded file does not exist
+       and then open it, or the reverse. */
+    map_path_intent(S(0), p, sizeof p, MAP_READ);
     c->eax = stat(p, &st) ? INVALID_HANDLE : S_ISDIR(st.st_mode) ? 0x10 : 0x80;
 }
 static void mkdir_recursive(const char* path) {
@@ -515,14 +521,14 @@ static void mkdir_recursive(const char* path) {
 }
 static void CreateDirectoryA_(Ctx* c) {
     char p[512];
-    map_path(S(0), p, sizeof p);
+    map_path_intent(S(0), p, sizeof p, MAP_WRITE);
     mkdir_recursive(p);
     set_error(c, 0);
     c->eax = 1;
 }
 static void DeleteFileA_(Ctx* c) {
     char p[512];
-    map_path(S(0), p, sizeof p);
+    map_path_intent(S(0), p, sizeof p, MAP_WRITE);
     c->eax = remove(p) == 0;
 }
 static void GetDiskFreeSpaceExA_(Ctx* c) {

@@ -12,6 +12,10 @@
 #include <math.h>
 #include "menu_font.h"
 #include "usm_switch.h"
+#include "switch_util.h"
+#include "draw_distance.h"
+#include "language_ui.h"
+#include <zlib.h>
 /* Generated every build by switch/build_info.cmake: USM_BUILD_SHA and
    USM_BUILD_BRANCH, when git was available. Absent in other builds. */
 #if defined(__has_include)
@@ -38,7 +42,7 @@ typedef struct {
 } MenuRow;
 
 static MenuRow s_graphics_rows[] = {
-    {"View distance", 2, 6, {"80 m", "100 m", "120 m (Default)", "150 m", "200 m", "Max (Far City)"}, "City view distance before fog"},
+    {"View distance", 2, 6, {"80 m", "100 m", "120 m (Default)", "150 m", "200 m", "240 m"}, "How far the city is drawn - save, then restart to apply in full"},
     {"Far city fog", 1, 2, {"Off", "On"}, "Show distance fog over Manhattan"},
     {"Particle detail", 1, 3, {"Low", "Medium (Default)", "High"}, "Smoke, fire, and explosion effects"},
     {"Resolution mode", 0, 4, {"Native 720p (1280x720) [Crisp]", "1080p Docked (1920x1080)", "Performance 544p (960x544)", "Low 480p (640x480)"}, "Internal 3D rendering resolution - restart the game to apply"},
@@ -88,12 +92,21 @@ static MenuRow s_perf_rows[] = {
 };
 
 static MenuRow s_qol_rows[] = {
-    {"Skip intro movies", 0, 2, {"Off", "On"}, "Automatically bypass splash screens"},
+    /* [0] back in the view now that BinkOpen_ can refuse the startup logos (movie_name.h). Same model index and
+       skip_intro= key as the hidden row it replaces, so settings.ini keeps its meaning; the name says only what
+       it does, the copyright screen is not identified and not claimed. Latched at boot, so it applies next boot. */
+    {"Skip startup logos", 0, 2, {"Off", "On"}, "Skip the four startup logos on the next boot - story movies still play"},
     {"Fast map pause", 0, 2, {"Off", "On"}, "Speed up minimap transition"},
-    /* [2] read-only note. Rows 0 and 1 had no consumer anywhere in the port (handoff 1.11 D4/D5), so they left the
-       view; they stay in the model so settings.ini keeps its keys and indices never shift. Skip intro comes back
-       when BinkOpen_ can refuse the intro movies (handoff 2.2d). */
-    {"Skip intro / fast map pause", 0, 1, {"Not on Switch yet"}, "Both did nothing on Switch, so they are hidden until they work (read-only)"}
+    /* [2] read-only note. Row 1 still has no consumer anywhere in the port (handoff 1.11), so it stays out of
+       the view; it stays in the model so settings.ini keeps its key and indices never shift. */
+    {"Fast map pause", 0, 1, {"Not on Switch yet"}, "It did nothing on Switch, so it is hidden until it works (read-only)"},
+    /* [3] Comic look only. Here rather than Graphics: one more Graphics row would make that tab scroll
+       or crush the Comic geometry that was just fitted whole. Saved as menu_pointer=. */
+    {"Comic pointer", 0, 2, {"Spider token", "UMP marker"}, "The marker on the selected row in the Comic menu look, loaded from your own game files"},
+    /* [4] game language, appended so 0..3 never move. Filled in at menu init from the Data/usm_lt*.usm files
+       actually installed (language_row_init): cur is a position in that installed list, not a language number,
+       and there is no settings.ini key - language.txt, which the boot reader already owns, is the only store. */
+    {"Language", 0, 1, {"-"}, "Game language from your installed files - restart to apply. This overlay stays English"}
 };
 
 static MenuRow s_system_rows[] = {
@@ -107,7 +120,12 @@ static MenuRow s_system_rows[] = {
     {"Clocks", 0, 1, {"-"}, "Selected CPU/GPU profiles, set on the Performance tab (read-only)"},
     /* Plain file name until the NRO/NSP USM_DIR switch lands: the full
        save:/ path would be wrong for NRO users. */
-    {"Settings file", 0, 1, {"settings.ini"}, "Holds these settings - registry.txt and resolution.txt sit beside it (read-only)"}
+    {"Settings file", 0, 1, {"settings.ini"}, "Holds these settings - registry.txt and resolution.txt sit beside it (read-only)"},
+    /* [6] mods overlay switch, [7] its read-only boot status (mods_overlay.c).
+       Appended so indices 0..5 never move; saved as mods=. Default On: an
+       absent mods folder is inert. Boot-time only, no hot reload. */
+    {"Mods enabled", 1, 2, {"Off", "On"}, "Replacement files in switch/usm/mods - save and relaunch to apply"},
+    {"Mods", 0, 1, {"-"}, "Mods found at startup - adding or changing one needs a relaunch (read-only)"}
 };
 
 static MenuRow s_debug_rows[] = {
@@ -190,11 +208,15 @@ static const int8_t s_perf_view[] = {
     HDR_HARDWARE, 4, 5, 6,
 };
 static const int8_t s_qol_view[] = {
-    HDR_GENERAL, 2,
+    HDR_OVERLAY, 3,
+    HDR_GENERAL, 0, 4, 2,
 };
+/* 2 headers + 8 rows: Classic shows 10 entries, so this fits exactly with
+   no scroll. Comic fitted the old 8 entries exactly (last row ended 505 of
+   506), so Comic System now scrolls under its existing scrollbar rule. */
 static const int8_t s_system_view[] = {
-    HDR_GENERAL, 0, 1, 2,
-    HDR_SESSION, 3, 4, 5,
+    HDR_GENERAL, 0, 1, 2, 6,
+    HDR_SESSION, 3, 4, 5, 7,
 };
 /* Debug [0] Wireframe is out of the view again: wired to glPolygonMode(GL_LINE) it soft-locked the whole title on
    hardware (2026-11-24 test, F1: presents stopped, log stopped, no crash file). Back only once the hang is understood. */
@@ -361,7 +383,9 @@ void options_apply_cpu_clock(int idx) {
     }
 }
 
+static void comic_art_cleanup(void);
 void options_menu_cleanup(void) {
+    comic_art_cleanup();
     if (s_clkrst_inited) {
         clkrstSetClockRate(&s_clk_cpu, 1020000000u);
         clkrstCloseSession(&s_clk_cpu);
@@ -406,10 +430,7 @@ __attribute__((noreturn)) void usm_exit_cleanly(void) {
 }
 
 float options_get_view_distance(void) {
-    static const float v[] = {80.0f, 100.0f, 120.0f, 150.0f, 200.0f, 1000.0f};
-    int idx = s_graphics_rows[0].cur;
-    if (idx < 0 || idx >= 6) idx = 2;
-    return v[idx];
+    return draw_distance_metres(s_graphics_rows[0].cur);
 }
 
 /* The frame rate cap is latched: the Perf row is a pending choice, and the
@@ -501,10 +522,14 @@ static void reset_defaults(void) {
 
     s_qol_rows[0].cur = 0; /* Off */
     s_qol_rows[1].cur = 0; /* Off */
+    s_qol_rows[3].cur = 0; /* Spider token */
+    /* [4] Language is not reset: Reset preserves language.txt (see the System action), so the row keeps
+       showing the language the next boot will use. At boot it is filled in by language_row_init. */
 
     s_system_rows[0].cur = 0;
     s_system_rows[1].cur = 0;
     s_system_rows[2].cur = 0;
+    s_system_rows[6].cur = 1; /* Mods On (absent folder is inert) */
 
     s_debug_rows[0].cur = 0; /* Off */
     s_debug_rows[1].cur = 0; /* Off */
@@ -518,7 +543,8 @@ static void reset_defaults(void) {
    guest changes resolution in its own Options menu) with a stale row. */
 static int s_res_at_load = 0;
 
-/* 1 when both files were written (crash-safe, util.c file_begin / file_commit) and committed */
+/* 1 when every file was written (each crash-safe on its own, util.c file_begin / file_commit; the
+   set is not truly atomic) and committed */
 static int save_settings(void) {
     char tmp[64];
     int ok = 1;
@@ -546,11 +572,22 @@ static int save_settings(void) {
             s_controls_rows[0].cur, s_controls_rows[1].cur);
     fprintf(f, "[performance]\nfps_cap=%d\nframe_gen=%d\nvsync=%d\nshow_fps=%d\ngpu_profile=%d\ncpu_clock=%d\ndensity2=%d\n\n",
             s_perf_rows[0].cur, s_perf_rows[1].cur, s_perf_rows[2].cur, s_perf_rows[3].cur, s_perf_rows[4].cur, s_perf_rows[5].cur, s_perf_rows[6].cur);
-    fprintf(f, "[qol]\nskip_intro=%d\nfast_map=%d\n\n",
-            s_qol_rows[0].cur, s_qol_rows[1].cur);
-    fprintf(f, "[debug]\nwireframe=%d\nlog=%d\n",
+    fprintf(f, "[qol]\nskip_intro=%d\nfast_map=%d\nmenu_pointer=%d\n\n",
+            s_qol_rows[0].cur, s_qol_rows[1].cur, s_qol_rows[3].cur);
+    fprintf(f, "[debug]\nwireframe=%d\nlog=%d\n\n",
             s_debug_rows[0].cur, s_debug_rows[1].cur);
+    fprintf(f, "[system]\nmods=%d\n", s_system_rows[6].cur);
     ok &= file_commit(f, tmp, USM_DIR "settings.ini");
+    /* The boot copy for the guest clip (shims_misc.c reg_defaults). Unlike
+       resolution.txt no guest writer owns this file, so every save writes
+       the chosen metres; renderer fog/culling already moved live, and the
+       guest city follows on the next boot. Either file failing fails the
+       save, but the two writes together are not atomic. */
+    FILE* df = file_begin(USM_DIR "distance.txt", tmp, sizeof tmp);
+    if (df) {
+        fprintf(df, "%.0f\n", draw_distance_metres(s_graphics_rows[0].cur));
+        ok &= file_commit(df, tmp, USM_DIR "distance.txt");
+    } else ok = 0;
     ok &= R_SUCCEEDED(fsdevCommitDevice("save"));
     if (ok) s_fps_cap_applied = fps_cap_for_row(s_perf_rows[0].cur);
     vlog("options: settings %s " USM_DIR "settings.ini\n", ok ? "saved to" : "NOT saved to");
@@ -569,7 +606,8 @@ static void load_settings(void) {
     while (fgets(line, sizeof line, f)) {
         int v;
         if (sscanf(line, "view_dist=%d", &v) == 1) {
-            if (v >= 0 && v < s_graphics_rows[0].num_opts) s_graphics_rows[0].cur = v;
+            /* Index-preserving migration (draw_distance.h): old index 5 is now 240 m. */
+            s_graphics_rows[0].cur = draw_distance_migrate_saved_index(v, s_graphics_rows[0].cur);
         } else if (sscanf(line, "fog=%d", &v) == 1) {
             if (v >= 0 && v < s_graphics_rows[1].num_opts) s_graphics_rows[1].cur = v;
         } else if (sscanf(line, "particles=%d", &v) == 1) {
@@ -604,22 +642,126 @@ static void load_settings(void) {
             if (v >= 0 && v < s_qol_rows[0].num_opts) s_qol_rows[0].cur = v;
         } else if (sscanf(line, "fast_map=%d", &v) == 1) {
             if (v >= 0 && v < s_qol_rows[1].num_opts) s_qol_rows[1].cur = v;
+        } else if (sscanf(line, "menu_pointer=%d", &v) == 1) {
+            if (v >= 0 && v < s_qol_rows[3].num_opts) s_qol_rows[3].cur = v;
         } else if (sscanf(line, "wireframe=%d", &v) == 1) {
             if (v >= 0 && v < s_debug_rows[0].num_opts) s_debug_rows[0].cur = v;
         } else if (sscanf(line, "log=%d", &v) == 1) {
             if (v >= 0 && v < s_debug_rows[1].num_opts) s_debug_rows[1].cur = v;
+        } else if (sscanf(line, "mods=%d", &v) == 1) {  /* new key: older files keep the default */
+            if (v >= 0 && v < s_system_rows[6].num_opts) s_system_rows[6].cur = v;
         }
     }
     fclose(f);
     s_res_at_load = s_graphics_rows[3].cur;
 }
 
+/* ---- Language row (QoL model [4]) ----
+   The boot mechanism is shims_misc.c's: language.txt holds 0..4, the text
+   comes from Data/usm_lt<letter>.usm, a missing file falls back to English.
+   This row only offers what is installed, checked once at menu init through
+   the same map_path and the same open the boot check makes, so it cannot
+   offer a language the next boot would refuse. The pure part (labels,
+   enumeration, fallback, file contents) is language_ui.h. Overlay strings
+   stay English either way; only the game's text changes, on restart. */
+static int s_lang_ids[USM_LANGUAGE_COUNT];
+static int s_lang_count = 0;
+static char s_lang_msg[96];
+
+static void language_row_init(void) {
+    int present[USM_LANGUAGE_COUNT] = {0};
+    for (int id = 0; id < USM_LANGUAGE_COUNT; id++) {
+        char raw[32], file[96];  /* the boot check's own buffer size */
+        if (!usm_language_game_path(raw, sizeof raw, id)) continue;
+        map_path(raw, file, sizeof file);
+        FILE* f = fopen(file, "r");
+        if (f) present[id] = 1, fclose(f);
+    }
+    s_lang_count = usm_language_installed(present, s_lang_ids);
+
+    int saved = -1;  /* no file: the row shows English when installed, else the first installed language */
+    file_recover(USM_DIR "language.txt");
+    FILE* f = fopen(USM_DIR "language.txt", "r");
+    if (f) {
+        char buf[32] = {0};
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        buf[n] = 0;
+        fclose(f);
+        saved = usm_language_parse(buf);
+    }
+
+    MenuRow* r = &s_qol_rows[4];
+    if (!s_lang_count) {
+        /* No language file at all: say so rather than offer an English the install does not have. */
+        r->cur = 0, r->num_opts = 1, r->opts[0] = "None found";
+        r->help = "No Data/usm_lt*.usm language file found in your game files (read-only)";
+    } else {
+        for (int i = 0; i < s_lang_count; i++) r->opts[i] = usm_language_label(s_lang_ids[i]);
+        r->num_opts = s_lang_count;
+        r->cur = usm_language_position(s_lang_ids, s_lang_count, saved);
+        /* One installed language stays visible as fixed information (num_opts == 1, so Left/Right do
+           nothing and no arrows are drawn): hiding it would leave a French-only player no way to see
+           what was detected, or to write it when language.txt is absent or names a missing file. */
+        r->help = s_lang_count == 1
+            ? "Only language in your installed files - Confirm sets it for the next restart"
+            : "Game language from your installed files - restart to apply. This overlay stays English";
+    }
+    vlog("options: language files installed %d, language.txt %d, row shows %s\n",
+         s_lang_count, saved, r->opts[r->cur]);
+}
+
+/* Write the row's language to language.txt now, crash-safe like the other
+   small files (file_begin / file_commit, file_recover on the boot read), so
+   a restart-only choice cannot be lost by forgetting Save settings. Only
+   an installed id can reach here. 1 when written and committed. */
+static int language_write_selected(void) {
+    MenuRow* r = &s_qol_rows[4];
+    char contents[8], tmp[64];
+    if (r->cur < 0 || r->cur >= s_lang_count ||
+        !usm_language_format(contents, sizeof contents, s_lang_ids[r->cur])) return 0;
+    FILE* f = file_begin(USM_DIR "language.txt", tmp, sizeof tmp);
+    int ok = 0;
+    if (f) {
+        fputs(contents, f);
+        ok = file_commit(f, tmp, USM_DIR "language.txt");
+        ok &= R_SUCCEEDED(fsdevCommitDevice("save"));
+    }
+    if (ok) snprintf(s_lang_msg, sizeof s_lang_msg, "Language: %s - restart the game to apply",
+                     usm_language_label(s_lang_ids[r->cur]));
+    else snprintf(s_lang_msg, sizeof s_lang_msg, "Language not saved - language.txt could not be written");
+    set_status(s_lang_msg, 4000);
+    vlog("options: language.txt %s (%s)\n", ok ? "written" : "NOT written", usm_language_label(s_lang_ids[r->cur]));
+    return ok;
+}
+
 static void init_gui_gl(void);
 
-void options_menu_init(void) {
+/* Settings load exactly once, from whichever thread needs them first.
+   options_menu_init runs on the render thread when the queued GL init is
+   processed, and nothing in that queue orders it before the game thread's
+   first BinkOpen, so the startup-logo check must be able to load them
+   itself. This is file work only (save:/ and romfs:/ are mounted in main
+   before the game thread starts); clocks and GL stay in options_menu_init.
+   Skip startup logos is latched here, like the frame rate cap: a row edit,
+   saved or not, never changes the session already running, it applies on
+   the next boot. */
+static int s_skip_logos_applied = 0;
+static pthread_once_t s_settings_once = PTHREAD_ONCE_INIT;
+static void load_settings_once(void) {
     reset_defaults();
     load_settings();
+    language_row_init();
     s_fps_cap_applied = fps_cap_for_row(s_perf_rows[0].cur);
+    s_skip_logos_applied = s_qol_rows[0].cur == 1;
+}
+
+int options_get_skip_startup_logos(void) {
+    pthread_once(&s_settings_once, load_settings_once);
+    return s_skip_logos_applied;
+}
+
+void options_menu_init(void) {
+    pthread_once(&s_settings_once, load_settings_once);
     g_row = view_first_selectable(g_tab);
     options_apply_gpu_profile(s_perf_rows[4].cur);
     options_apply_cpu_clock(s_perf_rows[5].cur);
@@ -662,6 +804,9 @@ static void change_value(MenuRow* r, int midx, int dir) {
     if (r->cur != old) vlog("options: change_value %s %d -> %d\n", r->name, old, r->cur);
     if (g_tab == TAB_PERF && midx == 4) s_pending_gpu = 1;
     if (g_tab == TAB_PERF && midx == 5) s_pending_cpu = 1;
+    /* Language writes on the step itself (restart-only, no Save settings to forget); a failed write
+       puts the row back, so it never shows a language the next boot will not use. */
+    if (g_tab == TAB_QOL && midx == 4 && r->cur != old && !language_write_selected()) r->cur = old;
 }
 
 #define BTN_UP    (HidNpadButton_Up | HidNpadButton_StickLUp)
@@ -980,6 +1125,12 @@ void options_menu_update(uint64_t kDown, uint64_t kHeld, int32_t lx, int32_t ly)
             remove(USM_DIR "settings.ini");
             remove(USM_DIR "registry.txt");
             remove(USM_DIR "resolution.txt");
+            /* The guest boot distance and its crash-recovery copy too, or a
+               reset renderer at 120 m would boot against the old distance.
+               language.txt is deliberately not removed: resetting settings must not change the
+               language of an install that may not even have the English text file. */
+            remove(USM_DIR "distance.txt");
+            remove(USM_DIR "distance.txt.tmp");
             /* Deletes on a journaled save:/ are only durable once committed. */
             fsdevCommitDevice("save");
             reset_defaults();
@@ -991,6 +1142,11 @@ void options_menu_update(uint64_t kDown, uint64_t kHeld, int32_t lx, int32_t ly)
             vlog("options_menu: Quit Game confirmed by user -> exiting to Horizon OS\n");
             usm_exit_cleanly();
         }
+    } else if (g_tab == TAB_QOL && midx == 4) {
+        /* Confirm writes the language shown instead of stepping: Left/Right already choose and write,
+           and this covers the start the row cannot step away from - language.txt absent, or naming a
+           missing file, with the row already on the only (or first) installed language. */
+        if (s_lang_count) language_write_selected();
     } else if (g_tab == TAB_DEBUG && midx == 5) {
         warp_to_downtown();
     } else if (g_tab == TAB_DEBUG && midx == 2) {
@@ -1390,6 +1546,9 @@ static const char* row_value(int entry, char* val_buf, size_t n, int arrows) {
         if (gi < 0 || gi >= s_perf_rows[4].num_opts) gi = 0;
         snprintf(val_buf, n, "%s / %s", s_perf_rows[5].opts[ci], s_perf_rows[4].opts[gi]);
         return val_buf;
+    } else if (g_tab == TAB_SYSTEM && entry == 7) {
+        mods_status(val_buf, (unsigned)n); /* boot index, read-only */
+        return val_buf;
     } else if (g_tab == TAB_DEBUG && entry == 3) {
         snprintf(val_buf, n, "%.1f", s_fps);
         return val_buf;
@@ -1416,7 +1575,7 @@ static const char* row_value(int entry, char* val_buf, size_t n, int arrows) {
    maroon banner for the selected row, a NOW card for the four settings that cost frame rate, help in a speech bubble,
    and button prompts in ink circles. The one change from the proposal, Brandon's: the backdrop's speed lines are a
    spider web. The maroon and yellow are the game's (COL_MAROON, COL_YELLOW above); the rest is shapes and the
-   overlay's own Aileron font, so nothing here comes from the game files.
+   overlay's own Aileron font, the approved spider, city band, bust and pointers load at runtime from the player's own dump (below).
    Geometry is the proposal's 1280x720 layout, scaled to the screen's height and centred. Classic never gets here. */
 #define COL_INK   0.0f, 0.0f, 0.0f
 #define COL_PAPER 0.980f, 0.973f, 0.941f  /* #FAF8F0 */
@@ -1526,6 +1685,193 @@ static void short_value(const char* opt, int res, char* out, size_t n) {
     out[k] = 0;
 }
 
+/* Approved Comic art, loaded at runtime from the player's own dump only.
+   GAME.PCPACK carries the white spider (#0), spider token (#4), Spider-Man
+   bust (#6) and city band (#33) as DXT1 DDS textures; data/ump.dat is the
+   UMP marker, a renamed 64x64 RGBA PNG. No game art is in this repo or the
+   NRO. Every texture is optional: a missing or mismatched file leaves
+   Claude's drawn Comic menu usable without that piece. */
+enum { ART_SPIDER, ART_TOKEN, ART_BUST, ART_CITY, ART_UMP, ART_COUNT };
+static GLuint s_art_tex[ART_COUNT];
+static int s_art_tried = 0;
+
+static uint32_t art_le32(const unsigned char* p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+static uint32_t art_be32(const unsigned char* p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+static unsigned char* art_read(const char* game_path, size_t cap, size_t* out_n) {
+    char path[512];
+    map_path(game_path, path, sizeof path);
+    FILE* f = fopen(path, "rb");
+    if (!f) return NULL;
+    unsigned char* d = NULL;
+    long n = -1;
+    if (fseek(f, 0, SEEK_END) == 0) n = ftell(f);
+    if (n > 0 && (size_t)n <= cap && fseek(f, 0, SEEK_SET) == 0) {
+        d = malloc((size_t)n);
+        if (d && fread(d, 1, (size_t)n, f) != (size_t)n) { free(d); d = NULL; }
+    }
+    fclose(f);
+    if (d) *out_n = (size_t)n;
+    return d;
+}
+static GLuint art_upload(const unsigned char* rgba, int w, int h) {
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, s_font_tex);
+    return tex;
+}
+/* DXT1 with its one-bit alpha, to RGBA8. These are tiny UI textures, so
+   decoding once at first Comic open keeps one texture path for all art. */
+static unsigned char* art_dxt1(const unsigned char* src, int w, int h) {
+    unsigned char* out = calloc((size_t)w * h, 4);
+    if (!out) return NULL;
+    for (int by = 0; by < h; by += 4) for (int bx = 0; bx < w; bx += 4, src += 8) {
+        unsigned c0 = src[0] | src[1] << 8, c1 = src[2] | src[3] << 8;
+        unsigned char pal[4][4];
+        const unsigned cs[2] = {c0, c1};
+        for (int i = 0; i < 2; i++) {
+            pal[i][0] = (unsigned char)(((cs[i] >> 11) & 31) * 255 / 31);
+            pal[i][1] = (unsigned char)(((cs[i] >> 5) & 63) * 255 / 63);
+            pal[i][2] = (unsigned char)((cs[i] & 31) * 255 / 31);
+            pal[i][3] = 255;
+        }
+        if (c0 > c1) {
+            for (int i = 0; i < 3; i++) {
+                pal[2][i] = (unsigned char)((2 * pal[0][i] + pal[1][i]) / 3);
+                pal[3][i] = (unsigned char)((pal[0][i] + 2 * pal[1][i]) / 3);
+            }
+            pal[2][3] = pal[3][3] = 255;
+        } else {
+            for (int i = 0; i < 3; i++) pal[2][i] = (unsigned char)((pal[0][i] + pal[1][i]) / 2);
+            pal[2][3] = 255;
+            pal[3][0] = pal[3][1] = pal[3][2] = pal[3][3] = 0;
+        }
+        uint32_t bits = art_le32(src + 4);
+        for (int i = 0; i < 16; i++) {
+            int x = bx + (i & 3), y = by + (i >> 2);
+            if (x < w && y < h) memcpy(out + ((size_t)y * w + x) * 4, pal[(bits >> (2 * i)) & 3], 4);
+        }
+    }
+    return out;
+}
+/* PCPACK entry names are not parsed: DDS headers are scanned in file order,
+   exactly as the extracted-sheet audit counted them, and a wanted texture
+   must match index, dimensions, DXT1 FourCC and available bytes. Caps keep
+   a wrong or hostile file from turning this into unbounded work. */
+static void art_load_pack(void) {
+    static const struct { int art, index, w, h; } want[] = {
+        {ART_SPIDER, 0, 256, 128}, {ART_TOKEN, 4, 32, 32},
+        {ART_BUST, 6, 128, 256}, {ART_CITY, 33, 256, 64},
+    };
+    size_t n = 0;
+    unsigned char* d = art_read("data/packs/pc/GAME.PCPACK", 16u << 20, &n);
+    if (!d) return;
+    int index = 0;
+    for (size_t i = 0; i + 128 <= n && index < 256; i++) {
+        if (memcmp(d + i, "DDS ", 4) || art_le32(d + i + 4) != 124 || art_le32(d + i + 76) != 32) continue;
+        int h = (int)art_le32(d + i + 12), w = (int)art_le32(d + i + 16);
+        if (w <= 0 || h <= 0 || w > 2048 || h > 2048) continue;
+        for (size_t k = 0; k < sizeof want / sizeof want[0]; k++) {
+            if (index != want[k].index || w != want[k].w || h != want[k].h) continue;
+            size_t bytes = (size_t)((w + 3) / 4) * ((h + 3) / 4) * 8;
+            if (memcmp(d + i + 84, "DXT1", 4) || i + 128 + bytes > n) continue;
+            unsigned char* rgba = art_dxt1(d + i + 128, w, h);
+            if (rgba) { s_art_tex[want[k].art] = art_upload(rgba, w, h); free(rgba); }
+        }
+        index++;
+        i += 127;  /* headers never overlap; loop adds the last byte */
+    }
+    free(d);
+}
+/* The one loose texture: ump.dat is an 8-bit non-interlaced RGB/RGBA PNG.
+   Only that shape is accepted, with size and chunk caps throughout. */
+static void art_load_ump(void) {
+    size_t n = 0;
+    unsigned char* d = art_read("data/ump.dat", 256u << 10, &n);
+    static const unsigned char sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    if (!d || n < 8 || memcmp(d, sig, 8)) { free(d); return; }
+    int w = 0, h = 0, channels = 0;
+    unsigned char* idat = NULL;
+    size_t idat_n = 0;
+    for (size_t i = 8; i + 12 <= n;) {
+        size_t len = art_be32(d + i);
+        if (len > n || i + 12 + len > n) break;
+        const unsigned char* type = d + i + 4, *body = d + i + 8;
+        if (!memcmp(type, "IHDR", 4) && len == 13) {
+            w = (int)art_be32(body); h = (int)art_be32(body + 4);
+            if (body[8] != 8 || body[10] || body[11] || body[12]) break;
+            channels = body[9] == 6 ? 4 : body[9] == 2 ? 3 : 0;
+        } else if (!memcmp(type, "IDAT", 4) && len) {
+            unsigned char* grown = realloc(idat, idat_n + len);
+            if (!grown) break;
+            idat = grown; memcpy(idat + idat_n, body, len); idat_n += len;
+        } else if (!memcmp(type, "IEND", 4)) break;
+        i += 12 + len;
+    }
+    free(d);
+    if (w != 64 || h != 64 || !channels || !idat) { free(idat); return; }
+    size_t stride = (size_t)w * channels, raw_n = (stride + 1) * h;
+    unsigned char* raw = malloc(raw_n), *rgba = calloc((size_t)w * h, 4);
+    uLongf got = (uLongf)raw_n;
+    int ok = raw && rgba && uncompress(raw, &got, idat, (uLong)idat_n) == Z_OK && got == raw_n;
+    free(idat);
+    for (int y = 0; ok && y < h; y++) {
+        unsigned char* row = raw + (size_t)y * (stride + 1) + 1;
+        const unsigned char* up = y ? row - stride - 1 : NULL;
+        int filter = row[-1];
+        if (filter > 4) { ok = 0; break; }
+        for (size_t x = 0; x < stride; x++) {
+            int a = x >= (size_t)channels ? row[x - channels] : 0;
+            int b = up ? up[x] : 0;
+            int c = up && x >= (size_t)channels ? up[x - channels] : 0;
+            int pred = filter == 1 ? a : filter == 2 ? b : filter == 3 ? (a + b) / 2 : 0;
+            if (filter == 4) {
+                int p = a + b - c, pa = abs(p - a), pb = abs(p - b), pc = abs(p - c);
+                pred = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+            }
+            row[x] = (unsigned char)(row[x] + pred);
+        }
+        for (int x = 0; x < w; x++) {
+            unsigned char* dst = rgba + ((size_t)y * w + x) * 4;
+            memcpy(dst, row + (size_t)x * channels, (size_t)channels);
+            if (channels == 3) dst[3] = 255;
+        }
+    }
+    if (ok) s_art_tex[ART_UMP] = art_upload(rgba, w, h);
+    free(raw); free(rgba);
+}
+static void comic_art_load(void) {
+    if (s_art_tried) return;
+    s_art_tried = 1;
+    art_load_pack();
+    art_load_ump();
+    vlog("options: comic art spider=%d token=%d bust=%d city=%d ump=%d\n",
+         !!s_art_tex[ART_SPIDER], !!s_art_tex[ART_TOKEN], !!s_art_tex[ART_BUST],
+         !!s_art_tex[ART_CITY], !!s_art_tex[ART_UMP]);
+}
+static void comic_art_cleanup(void) {
+    for (int i = 0; i < ART_COUNT; i++)
+        if (s_art_tex[i]) { glDeleteTextures(1, &s_art_tex[i]); s_art_tex[i] = 0; }
+    s_art_tried = 0;
+}
+static void c_art(int art, float x, float y, float w, float h,
+                  float u0, float v0, float u1, float v1, float shade) {
+    if (!s_art_tex[art]) return;
+    glBindTexture(GL_TEXTURE_2D, s_art_tex[art]);
+    add_quad(CX(x), CY(y), CX(x + w), CY(y + h), u0, v0, u1, v1, shade, shade, shade, 1.0f);
+    flush_verts(1);
+    glBindTexture(GL_TEXTURE_2D, s_font_tex);
+}
+
 #define C_ROW_TOP   142.0f
 #define C_ROW_BOT   506.0f   /* the speech bubble's tail starts below this */
 #define C_ROW_H      47.0f
@@ -1534,6 +1880,7 @@ static void short_value(const char* opt, int res, char* out, size_t n) {
 static void render_comic(float sw, float sh) {
     s_ck = sh / 720.0f;
     s_cox = (sw - 1280.0f * s_ck) * 0.5f;
+    comic_art_load();
     const int8_t* view = s_tab_views[g_tab];
     const int count = s_tab_view_counts[g_tab];
 
@@ -1564,6 +1911,14 @@ static void render_comic(float sw, float sh) {
             if (rad > 0.3f) c_disc((float)xx, (float)yy, rad, 6, 1, 1, 1, 0.12f);
         }
     c_web();
+    flush_verts(0);
+    if (s_art_tex[ART_CITY]) {  /* darkened title city band behind OPTIONS and the tabs, mirror-tiled so repeats meet */
+        for (int i = 0; i < 4; i++)
+            c_art(ART_CITY, 66.0f + i * 286.5f, 52, 286.5f, 72,
+                  i & 1 ? 1.0f : 0.0f, 0, i & 1 ? 0.0f : 1.0f, 1, 0.62f);
+        c_rect(66, 122, 1212, 125, COL_INK, 1.0f);
+        flush_verts(0);
+    }
 
     float tx = 470.0f, tab_x[NUM_TABS], tab_w[NUM_TABS];             /* slanted tab banners, inked */
     for (int t = 0; t < NUM_TABS; t++) {
@@ -1576,7 +1931,7 @@ static void render_comic(float sw, float sh) {
     }
 
     MenuRow* rows = s_tab_rows[g_tab];
-    float y = C_ROW_TOP;
+    float y = C_ROW_TOP, sel_y = -1.0f;
     for (int r = top; r < end; r++) {                                /* caption boxes and the selected banner */
         if (view[r] < 0) {
             float w = c_text_w(header_name(view[r]), 17.0f) + 28.0f;
@@ -1586,6 +1941,7 @@ static void render_comic(float sw, float sh) {
             continue;
         }
         if (r == g_row) {
+            sel_y = y;
             c_para(70, y, 1030, y + 42, 22, COL_INK, 1.0f);           /* its ink shadow */
             c_para(64, y - 4, 1024, y + 38, 22, COL_MAROON, 1.0f);
             add_tri(CX(1046), CY(y - 4), CX(1080), CY(y - 4), CX(1024), CY(y + 38), C255(150, 20, 20), 1.0f);
@@ -1604,9 +1960,11 @@ static void render_comic(float sw, float sh) {
     c_rect(1050, 150, 1196, 520, C255(30, 34, 48), 1.0f);
 
     c_rrect(106, 544, 1004, 632, 30, COL_INK, 1.0f);                 /* help: a speech bubble */
-    add_tri(CX(214), CY(548), CX(256), CY(548), CX(197), CY(508), COL_INK, 1.0f);
+    if (s_art_tex[ART_BUST]) add_tri(CX(985), CY(556), CX(985), CY(614), CX(1096), CY(580), COL_INK, 1.0f);
+    else add_tri(CX(214), CY(548), CX(256), CY(548), CX(197), CY(508), COL_INK, 1.0f);
     c_rrect(110, 548, 1000, 628, 26, COL_PAPER, 1.0f);
-    add_tri(CX(220), CY(552), CX(250), CY(552), CX(203), CY(516), COL_PAPER, 1.0f);
+    if (s_art_tex[ART_BUST]) add_tri(CX(989), CY(562), CX(989), CY(608), CX(1088), CY(580), COL_PAPER, 1.0f);
+    else add_tri(CX(220), CY(552), CX(250), CY(552), CX(203), CY(516), COL_PAPER, 1.0f);
 
     char confirm[2] = {confirm_letter(), 0}, back[2] = {back_letter(), 0};
     const char* fkey[3] = {"L R", confirm, back};
@@ -1616,8 +1974,19 @@ static void render_comic(float sw, float sh) {
     }
     flush_verts(0);
 
+    /* Approved A2 art: bigger spider breaking the left frame, selected-row
+       pointer, and the bust flipped by UVs to face his bubble. */
+    c_art(ART_SPIDER, 54, 56, 148, 74, 0, 0, 1, 1, 1.0f);
+    if (sel_y >= 0.0f) {
+        if (s_qol_rows[3].cur == 1 && s_art_tex[ART_UMP])
+            c_art(ART_UMP, 67, sel_y - 3, 37, 38, 56.0f / 64, 0, 0, 57.0f / 64, 1.0f);
+        else
+            c_art(ART_TOKEN, 69, sel_y + 3, 38, 27, 1.0f / 32, 5.0f / 32, 31.0f / 32, 26.0f / 32, 1.0f);
+    }
+    c_art(ART_BUST, 1082, 518, 108, 162, 1, 0, 0, 192.0f / 256, 1.0f);
+
     /* ---- Text (mode 1) ---- */
-    c_text(92, 84, 40, "OPTIONS", 0, 1, 1, 3.0f, C255(0xF0, 0x9A, 0x30), 1.0f);
+    c_text(s_art_tex[ART_SPIDER] ? 214 : 92, 84, 40, "OPTIONS", 0, 1, 1, 3.0f, C255(0xF0, 0x9A, 0x30), 1.0f);
     for (int t = 0; t < NUM_TABS; t++) {
         if (t == g_tab) c_text(tab_x[t] + tab_w[t] * 0.5f + 5, 88, 17, kTabNames[t], 1, 1, 1, 0, COL_YELLOW, 1.0f);
         else            c_text(tab_x[t] + tab_w[t] * 0.5f + 5, 88, 17, kTabNames[t], 1, 1, 1, 0, C255(215, 220, 230), 1.0f);
