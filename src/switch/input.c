@@ -182,7 +182,7 @@ static void pad_state(uint32_t out, uint32_t cb) {
     int rx = g_rstick.x;
     int ry = g_rstick.y;
     /* No overlay camera-invert flip here: camera invert is owned by the
-       game's own Options menu (Brandon's call, §3.4 fallback), so there is
+       game's own Options menu (§3.4 fallback), so there is
        no overlay invert setting left to read. */
 
     /* Camera stick sensitivity (stick_response.h): deadzone first, then the

@@ -57,7 +57,7 @@ static MenuRow s_graphics_rows[] = {
 
 static MenuRow s_controls_rows[] = {
     /* Model indices: getters/save/load read these by number — never reorder.
-       Invert X/Y were removed (Brandon's call, §3.4 fallback): camera invert lives
+       Invert X/Y were removed (§3.4 fallback): camera invert lives
        in the game's own Options menu, which is the single source of truth.
        Rumble row removed: placebo, no vibration path (CreateEffect = E_NOTIMPL);
        keeping an honest "not supported" row instead is a one-line change. */
@@ -86,7 +86,7 @@ static MenuRow s_perf_rows[] = {
     {"FPS Counter", 0, 2, {"Hidden", "Visible"}, "On-screen frame rate overlay"},
     {"GPU Performance Profile", 0, 3, {"Stock (307 MHz)", "Boost (384 MHz)", "High (460 MHz)"}, "Official Nintendo GPU clock profile"},
     {"CPU Overclock", 0, 4, {"Stock (1020 MHz)", "Boost (1224 MHz)", "High (1581 MHz)", "Max (1785 MHz)"}, "CPU clock speed (clkrst)"},
-    /* Drives density_cap() (d3d9_null.c). Default = 0.15, the crowd level the port has always run at (Brandon's call,
+    /* Drives density_cap() (d3d9_null.c). Default = 0.15, the crowd level the port has always run at (
        2026-11-24). Saved as density2=: the old density= index belonged to a dead row with different steps. */
     {"Pedestrian & Traffic", 1, 5, {"None", "Low (Default)", "Medium", "High", "Full (PC)"}, "How many people and cars the city spawns - higher costs frame rate, new areas fill in first"}
 };
@@ -484,7 +484,7 @@ int options_get_wireframe(void) {
     return (idx == 1);
 }
 
-/* Camera invert is owned by the game's own Options menu (Brandon's call,
+/* Camera invert is owned by the game's own Options menu (
    §3.4 fallback) — there is no overlay invert setting any more, so the
    overlay invert getters and the rx/ry flip in input.c are removed with it. */
 
@@ -1573,7 +1573,7 @@ static const char* row_value(int entry, char* val_buf, size_t n, int arrows) {
    The approved proposal (overlay-mockups/usm.png, Dec 15), drawn for real: a comic panel with a thick ink keyline and
    an offset red print shadow, OPTIONS lettering, slanted tab banners, yellow caption boxes for sections, a slanted
    maroon banner for the selected row, a NOW card for the four settings that cost frame rate, help in a speech bubble,
-   and button prompts in ink circles. The one change from the proposal, Brandon's: the backdrop's speed lines are a
+   and button prompts in ink circles. The one change from the proposal: the backdrop's speed lines are a
    spider web. The maroon and yellow are the game's (COL_MAROON, COL_YELLOW above); the rest is shapes and the
    overlay's own Aileron font, the approved spider, city band, bust and pointers load at runtime from the player's own dump (below).
    Geometry is the proposal's 1280x720 layout, scaled to the screen's height and centred. Classic never gets here. */

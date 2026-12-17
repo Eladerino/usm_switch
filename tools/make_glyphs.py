@@ -8,7 +8,7 @@ The icons are drawn in code (a dark disc with the coloured symbol, L/R as grey k
 gl.c draws font glyphs that point at it (native.c f_7791a0).
 
 --target switch: builds src/switch/glyphs.h from Kenney's Input Prompts 1.5A (CC0,
-tools/button-art, the same set Brandon's SPM project vendors at tools/button-art/),
+tools/button-art, the same set the SPM project vendors at tools/button-art/),
 same 256x32 RGBA atlas, same 8 slots, in the slot order the game expects:
 0 B (Jump), 1 A (Wall Crawl / Web), 2 Y (Punch), 3 X (Kick), 4 L (Web Zip),
 5 R (Web Swing). Each Kenney glyph (a white disc / shoulder shape with the letter
