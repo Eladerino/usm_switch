@@ -31,7 +31,7 @@ static MenuRow s_graphics_rows[] = {
     {"View distance", 2, 6, {"80 m", "100 m", "120 m (Default)", "150 m", "200 m", "Max (Far City)"}, "City view distance before fog"},
     {"Far city fog", 1, 2, {"Off", "On"}, "Show distance fog over Manhattan"},
     {"Particle detail", 1, 3, {"Low", "Medium (Default)", "High"}, "Smoke, fire, and explosion effects"},
-    {"Resolution mode", 0, 4, {"Native 720p (1280x720) [Crisp]", "1080p Docked (1920x1080)", "Performance 544p (960x544)", "Low 480p (640x480)"}, "Internal 3D rendering resolution"},
+    {"Resolution mode", 0, 4, {"Native 720p (1280x720) [Crisp]", "1080p Docked (1920x1080)", "Performance 544p (960x544)", "Low 480p (640x480)"}, "Internal 3D rendering resolution — restart the game to apply"},
     {"Anti-Aliasing (FXAA)", 0, 4, {"Off", "Low (Light)", "Medium (Smooth)", "High (Ultra Smooth)"}, "Removes pixelated edges and jaggies from character and city"},
     {"Rescaling / Sharpening", 0, 4, {"Bilinear", "Bicubic Sharp", "FSR 1.0 (EASU+RCAS)", "FSR Ultra Sharp"}, "Adaptive contrast sharpening & image reconstruction"}
 };
@@ -39,8 +39,8 @@ static MenuRow s_graphics_rows[] = {
 static MenuRow s_controls_rows[] = {
     {"Camera Invert X", 0, 2, {"Normal", "Inverted"}, "Horizontal camera rotation"},
     {"Camera Invert Y", 0, 2, {"Normal", "Inverted"}, "Vertical camera pitch"},
-    {"Stick Sensitivity", 2, 5, {"0.5x", "0.75x", "1.0x (Normal)", "1.25x", "1.5x"}, "Look stick sensitivity"},
-    {"Vibration / Rumble", 1, 2, {"Off", "On"}, "HD Rumble feedback on hits & web swing"},
+    {"Camera Stick Sensitivity", 2, 5, {"0.5x", "0.75x", "1.0x (Normal)", "1.25x", "1.5x"}, "Right-stick camera speed only"},
+    {"Vibration / Rumble", 1, 2, {"Off", "On"}, "Vibration is not supported on Switch — this setting has no effect"},
     {"Swap A/B buttons", 0, 2, {"Off (B: Jump, A: Action)", "On (A: Jump, B: Action)"}, "Swap A and B button functions"},
     {"--- Controller Map ---", 0, 1, {"[ Switch Layout ]"}, "Read-only gamepad button mapping reference"},
     {"Button 1 (B)", 0, 1, {"Jump (B)"}, "Standard jump, release web swing, menu confirm"},
@@ -49,6 +49,7 @@ static MenuRow s_controls_rows[] = {
     {"Button 4 (X)", 0, 1, {"Kick / Heavy (X)"}, "Kick, heavy attack combos"},
     {"Button 5 (L / ZL)", 0, 1, {"Web Zip (L / ZL)"}, "Quick web zip forward"},
     {"Button 6 (R / ZR)", 0, 1, {"Web Swing (R / ZR)"}, "Web swing, shoot web"},
+    {"Button 7 (—)", 0, 1, {"(Unused)"}, "No action is bound to Button 7"},
     {"Button 8 (Plus)", 0, 1, {"Pause Game (Plus)"}, "Pause menu and in-game options"},
     {"Button 9 (LS Click)", 0, 1, {"Open Map (LS Click)"}, "In-game city map overview (Left Stick click)"},
     {"Button 10 (RS Click)", 0, 1, {"Center Camera (RS Click)"}, "Reset camera behind Spider-Man (Right Stick click)"},
