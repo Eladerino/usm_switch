@@ -19,8 +19,9 @@ typedef struct {
     uint32_t sent;                                  /* gl.c, game thread: level 0 / the buffer is in a command */
     uint32_t gen;                                   /* a buffer's content version: new on every write Lock */
     uint32_t gl_bytes;                              /* gl.c: texture bytes held by GL, the report */
-    uint32_t tp[4];                                 /* gl.c, render thread: the sampler parameters last set on this texture */
+    uint32_t tp[5];                                 /* gl.c, render thread: the sampler parameters last set on this texture (mag, min, wraps, anisotropy) */
     uint32_t base;                                  /* gl.c: the level uploaded as GL level 0 (texture size cap) */
+    uint32_t texhash_decided;                       /* texhash.c: the hash-log instrument decided this texture once */
 } Res;
 static inline Res* res(uint32_t obj) { return H(LD32(obj + 8)); }
 
@@ -65,6 +66,8 @@ extern uint64_t g_draw_us, g_upload_us, g_swap_us, g_glcall_us, g_render_us;  /*
 extern uint32_t g_tex_bytes, g_vbuf_bytes, g_cmd_bytes;
 extern uint32_t g_client_draws, g_client_bytes;  /* draws whose vertices were copied into the command, and the bytes */
 void res_drop_bits(Res* r);
+void texhash_note(Res* r, int from_draw);  /* texhash.c: off unless texmod_hash_log.txt exists; logging only */
+void texhash_present(void);
 
 /* shaders and vertex declarations keep a copy of their bytecode / elements: word 2 guest address, word 3 bytes */
 static inline const uint32_t* obj_copy(uint32_t obj, uint32_t* bytes) {

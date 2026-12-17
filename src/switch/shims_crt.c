@@ -55,11 +55,11 @@ static void __getmainargs(Ctx* c) {
     c->eax = 0;
 }
 
+void reg_flush(void);
 static void exit_(Ctx* c) {
     vlog("exit(%d) called: exiting cleanly to Horizon OS\n", (int)ARG(0));
     crt_run_onexit();
-    options_menu_cleanup();
-    svcExitProcess();
+    usm_exit_cleanly();
 }
 
 /* ---- strings ---- */
@@ -181,7 +181,7 @@ static void bsearch_(Ctx* c);
 /* ---- files: a guest FILE* is the host FILE* (the game only passes it back to these) ---- */
 static void fopen_(Ctx* c) {
     char p[512];
-    map_path(S(0), p, sizeof p);
+    map_path_intent(S(0), p, sizeof p, mods_fopen_intent(S(1)));
     FILE* f = fopen(p, S(1));
     if (!f) vlog("fopen %s (%s) failed\n", p, S(1));
     c->eax = G(f);
@@ -203,9 +203,9 @@ void* crt_file(uint32_t f) {
     return H(f);
 }
 #define F(i) ((FILE*)crt_file(ARG(i)))
-static void fclose_(Ctx* c) { c->eax = (uint32_t)fclose(F(0)); fsdevCommitDevice("save"); }
+static void fclose_(Ctx* c) { c->eax = (uint32_t)fclose(F(0)); save_commit_if_dirty(); }
 static void fread_(Ctx* c) { c->eax = (uint32_t)fread(H(ARG(0)), ARG(1), ARG(2), F(3)); }
-static void fwrite_(Ctx* c) { c->eax = (uint32_t)fwrite(H(ARG(0)), ARG(1), ARG(2), F(3)); }
+static void fwrite_(Ctx* c) { c->eax = (uint32_t)fwrite(H(ARG(0)), ARG(1), ARG(2), F(3)); if (c->eax) save_mark_dirty(); }
 static void fseek_(Ctx* c) { c->eax = (uint32_t)fseek(F(0), (long)(int32_t)ARG(1), (int)ARG(2)); }
 static void ftell_(Ctx* c) { c->eax = (uint32_t)ftell(F(0)); }
 static void feof_(Ctx* c) { c->eax = (uint32_t)feof(F(0)); }
@@ -280,7 +280,7 @@ static void fatal_(Ctx* c, const char* what) {
 static void _purecall_(Ctx* c) { fatal_(c, "pure virtual function call"); }
 static void _CxxThrowException_(Ctx* c) { fatal_(c, "C++ exception thrown (never seen on the PC)"); }
 static void terminate_(Ctx* c) { fatal_(c, "std::terminate"); }
-static void _amsg_exit_(Ctx* c) { vlog("_amsg_exit(%d)\n", (int)ARG(0)); options_menu_cleanup(); svcExitProcess(); }
+static void _amsg_exit_(Ctx* c) { vlog("_amsg_exit(%d)\n", (int)ARG(0)); usm_exit_cleanly(); }
 static void __security_error_handler_(Ctx* c) { fatal_(c, "/GS buffer overrun check failed (a shim popped the wrong stack size?)"); }
 
 /* sscanf for the game: results go to guest pointers. %d %i %u %x %o %c %s %[..] %f %e %g %n, with *, width, h/l. */
@@ -351,12 +351,12 @@ static void sscanf_(Ctx* c) {
 static void _getcwd(Ctx* c) { strncpy(S(0), GAME_CWD, ARG(1)); c->eax = ARG(0); }
 static void _mkdir_(Ctx* c) {
     char p[512];
-    map_path(S(0), p, sizeof p);
+    map_path_intent(S(0), p, sizeof p, MAP_WRITE);
     c->eax = (uint32_t)mkdir(p, 0777);
 }
 static void remove_(Ctx* c) {
     char p[512];
-    map_path(S(0), p, sizeof p);
+    map_path_intent(S(0), p, sizeof p, MAP_WRITE);
     c->eax = (uint32_t)remove(p);
 }
 

@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 
 #include "d3d9.h"
+#include "options_menu.h"  /* options_get_density (density_cap) */
 
 static uint32_t vt_d3d, vt_dev, vt_tex, vt_cube, vt_surf, vt_vb, vt_ib, vt_vs, vt_ps, vt_decl, vt_query, vt_sb, vt_swap;
 
@@ -377,21 +378,23 @@ static void dev_GetAvailableTextureMem(Ctx* c) { c->eax = 128u << 20; }
 static void dev_GetDisplayMode(Ctx* c) { uint32_t m[4] = {W, HGT, 60, FMT_X8R8G8B8}; memcpy(H(ARG(2)), m, 16); c->eax = 0; }
 /* Vita speed: the script commands set_pedestrian_density / set_traffic_density / set_parking_density store 0..1 floats
    (FUN_006c2e10, 6bcf30, 6bcf40) that the spawners read; capping them means fewer people and cars to simulate and draw.
-   Checked once a frame: the scripts only set them now and then. The cap: ux0:data/usm/density.txt (0..1, default
-   0.15; 1 = as the game sets them). */
+   Checked once a frame: the scripts only set them now and then. The cap (0..1; 1 = as the game sets them) is the
+   overlay's Pedestrian & Traffic row, read live (default 0.15). A density.txt in USM_DIR still overrides it, read
+   once, for testing. Lowering applies on the next frame; raising only shows once the scripts set the floats again
+   (a new area), since the cap clamps down and never pushes a value up. */
 float density_cap(void) {  /* also native.c f_6c2e10 */
-    static float cap = -1;
-    if (cap < 0) {
-        cap = 0.15f;
+    static float file_cap = -2;  /* -2 unread, -1 no override */
+    if (file_cap < -1.5f) {
+        file_cap = -1;
         FILE* f = fopen(USM_DIR "density.txt", "r");
         if (f) {
-            if (fscanf(f, "%f", &cap) != 1 || cap < 0) cap = 0.15f;
+            if (fscanf(f, "%f", &file_cap) != 1 || file_cap < 0) file_cap = -1;
             fclose(f);
         }
-        if (getenv("VPC_DENSITY")) cap = (float)atof(getenv("VPC_DENSITY"));  /* vpc tests */
-        vlog("density cap %.2f (density.txt)\n", cap);
+        if (getenv("VPC_DENSITY")) file_cap = (float)atof(getenv("VPC_DENSITY"));  /* vpc tests */
+        if (file_cap >= 0) vlog("density cap %.2f from density.txt (overrides the overlay row)\n", file_cap);
     }
-    return cap;
+    return file_cap >= 0 ? file_cap : options_get_density();
 }
 static void cap_density(void) {
     static const uint32_t at[] = {0x937ff0u, 0x937ff8u, 0x937ffcu};  /* pedestrians, traffic, parked cars */
@@ -508,10 +511,14 @@ static void dev_Present(Ctx* c) {
              (int)((mallinfo().uordblks - g_game_bytes - g_tex_bytes - g_vbuf_bytes - g_cmd_bytes) >> 20),
              g_client_draws / f, g_client_bytes / 1024.0 / f, gl_mem_free_mb(0), gl_mem_free_mb(1));
 #ifdef USM_OPENGL
-        extern uint64_t g_present_us;
+        extern uint64_t g_present_us, g_cap_us, g_swap_block_us;
         extern uint64_t g_tex_live;
-        vlog("render thread: %.1f ms/frame busy, %.1f in the frame cap and swap; %.0f triangles/frame, textures %u MB in GL\n", (g_render_us > g_present_us ? g_render_us - g_present_us : 0) / 1000.0 / f, g_present_us / 1000.0 / f, g_tris / f, (uint32_t)(g_tex_live >> 20));
-        g_present_us = 0;
+        vlog("render thread: %.1f ms/frame busy, %.1f in the frame cap, %.1f blocked in swap; %.0f triangles/frame, textures %u MB in GL\n", (g_render_us > g_present_us ? g_render_us - g_present_us : 0) / 1000.0 / f, g_cap_us / 1000.0 / f, g_swap_block_us / 1000.0 / f, g_tris / f, (uint32_t)(g_tex_live >> 20));
+        g_present_us = g_cap_us = g_swap_block_us = 0;
+        extern uint32_t g_save_commit_calls, g_close_calls;
+        extern uint64_t g_save_commit_us;
+        vlog("save commits: %u from %u guest closes, %.1f ms in fsdevCommitDevice\n", g_save_commit_calls, g_close_calls, g_save_commit_us / 1000.0);
+        g_save_commit_calls = g_close_calls = 0, g_save_commit_us = 0;
         extern uint64_t g_dt[5];
         vlog("draw time ms/frame: setup %.1f program %.1f uniforms %.1f textures %.1f rest %.1f\n", g_dt[0] / 1000.0 / f, g_dt[1] / 1000.0 / f, g_dt[2] / 1000.0 / f, g_dt[3] / 1000.0 / f, g_dt[4] / 1000.0 / f);
         memset(g_dt, 0, sizeof g_dt);

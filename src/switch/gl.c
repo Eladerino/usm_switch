@@ -17,12 +17,42 @@
 
 #include "d3d9.h"
 #include "d3d_cg.h"
+#include "draw_census.h"
 #include "glyphs.h"
 #include "options_menu.h"
 #include "usm_switch.h"
 
 #define SWITCH_SCREEN_W 1280
 #define SWITCH_SCREEN_H 720
+
+/* EXT_texture_filter_anisotropic is not in this glad build (no symbols for it), so its two enums are
+   defined here and the extension is found by name at init; the entry points used are core GL. */
+#ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+#endif
+#ifndef GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+#endif
+static float g_aniso_max;  /* the driver's anisotropy maximum, 0 or 1 when the extension is absent */
+static int g_aniso_cap = -1;
+static void aniso_load(void) {  /* aniso.txt in USM_DIR, default 4: the port's ceiling on the game's request */
+    if (g_aniso_cap >= 0) return;
+    g_aniso_cap = 4;
+    FILE* f = fopen(USM_DIR "aniso.txt", "r");
+    if (f) {
+        if (fscanf(f, "%d", &g_aniso_cap) != 1) g_aniso_cap = 4;
+        fclose(f);
+    }
+    if (g_aniso_cap < 1) g_aniso_cap = 1;
+}
+static uint32_t aniso_of(uint32_t want) {  /* the game's s[10], or the port default when it never asked */
+    if (g_aniso_max <= 1) return 1;
+    aniso_load();
+    uint32_t v = want > 1 ? want : 4;
+    if (v > (uint32_t)g_aniso_cap) v = (uint32_t)g_aniso_cap;
+    if (v > (uint32_t)g_aniso_max) v = (uint32_t)g_aniso_max;
+    return v ? v : 1;
+}
 
 GLuint g_main_vao = 0;
 void gl_bind_main_vao(void) {
@@ -66,6 +96,9 @@ static uint32_t bb_w, bb_h;  /* the backbuffer's, letterboxed on the screen */
 static float bb_scale, bb_ox, bb_oy;
 static GLuint g_fb;
 static GLuint g_white, g_black, g_glyphs;  /* g_glyphs: the button icons (glyphs.h) */
+/* The overlay draws the same button icons (options_menu.c): it shares this
+   texture rather than uploading glyphs.h a second time. 0 until gl init. */
+unsigned int gl_icon_texture(void) { return g_glyphs; }
 static uint32_t g_arrays;  /* attribute arrays enabled */
 static int g_gc_off;  /* the state cache (below) */
 static void gc_reset(void);
@@ -73,7 +106,17 @@ static double g_dump_every;  /* seconds between frame dumps (dump_frame), 0: off
 static FILE* g_report;       /* open while the frame being dumped draws */
 static Res* g_last_rt;       /* the texture target last drawn into in that frame */
 
-uint64_t g_present_us;  /* render thread: in the cap and the swap, so not work (the report) */
+/* render thread, not work (the report): g_present_us = g_cap_us + g_swap_block_us. The cap is pace()'s sleep, the
+   swap block is eglSwapBuffers waiting for a free buffer (VSync); split so "is the cap or VSync pacing us" is a
+   number. Post-processing and the overlay draw used to sit inside this window and now count as busy time. */
+uint64_t g_present_us, g_cap_us, g_swap_block_us;
+static inline uint64_t present_now_us(void) { return armTicksToNs(armGetSystemTick()) / 1000ull; }
+static void timed_swap(void) {
+    uint64_t t = present_now_us();
+    eglSwapBuffers(s_display, s_surface);
+    t = present_now_us() - t;
+    g_swap_block_us += t, g_present_us += t;
+}
 static GLuint solid(uint32_t rgba) {
     GLuint t;
     glGenTextures(1, &t);
@@ -82,6 +125,7 @@ static GLuint solid(uint32_t rgba) {
     return t;
 }
 
+static void cache_preload(void);
 static void init_(uint32_t bw, uint32_t bh) {
     static int done;
     g_bw = bw ? bw : W, g_bh = bh ? bh : HGT;
@@ -149,6 +193,19 @@ static void init_(uint32_t bw, uint32_t bh) {
     options_menu_init();
     vlog("gl: Nintendo Switch OpenGL initialized: GL %s, SL %s, Renderer %s\n",
          glGetString(GL_VERSION), glGetString(GL_SHADING_LANGUAGE_VERSION), glGetString(GL_RENDERER));
+    {  /* anisotropy capability: find the extension by name (see the defines above) */
+        GLint n_ext = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &n_ext);
+        for (GLint i = 0; i < n_ext; i++)
+            if (!strcmp((const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i), "GL_EXT_texture_filter_anisotropic")) {
+                glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &g_aniso_max);
+                break;
+            }
+        aniso_load();
+        vlog("gl: anisotropic filtering %s (driver max %.0fx, cap %dx, aniso.txt)\n",
+             g_aniso_max > 1 ? "available" : "unavailable", g_aniso_max, g_aniso_cap);
+    }
+    cache_preload();  /* at boot: the shader cache files are read here, not on a program's first use in play */
 
     cg_log = vlog;
     FILE* d = fopen(USM_DIR "gl_cache.txt", "r");
@@ -274,6 +331,36 @@ static void report(const char* fmt, ...) {
     vfprintf(g_report, fmt, ap);
     va_end(ap);
 }
+/* Draw census (draw_census.h), inside the dump report only: dump.txt is the
+   switch, so a normal boot pays one branch in draw_ and writes nothing. It
+   answers what the plain report cannot: per-draw class, ordinal, the bounds
+   of every vertex actually drawn (the report prints the first four vertices
+   of the buffer, indexed or not), UV bounds, and one clip-constant sample per
+   shader/view/scissor. Draws the recording side culled (too_far, the early
+   cull) never reach draw_ and are NOT in here; a culling census needs the
+   recording side and is a separate instrument. */
+static int g_census_on;
+static uint32_t g_census_frames, g_census_ordinal, g_census_detail, g_census_trunc, g_census_n[CENSUS_N];
+static struct { uint32_t vs, vpw, vph; int cls; int32_t sc[4]; } g_census_seen[CENSUS_MAX_VS_SAMPLES];
+static int g_census_seen_n;
+static void census_summary(void) {
+    if (!g_census_on) return;
+    report("census-summary draws %u detailed %u truncated %u samples %d", g_census_ordinal, g_census_detail,
+           g_census_trunc, g_census_seen_n);
+    for (int i = 0; i < CENSUS_N; i++) report(" %s %u", census_name(i), g_census_n[i]);
+    report("\n");
+    g_census_on = 0;
+}
+static void census_begin(uint32_t frame) {
+    g_census_ordinal = g_census_detail = g_census_trunc = 0;
+    g_census_seen_n = 0;
+    memset(g_census_n, 0, sizeof g_census_n);
+    g_census_on = g_census_frames < CENSUS_MAX_FRAMES;
+    if (!g_census_on) { report("census off: %d frames this boot already (cap)\n", CENSUS_MAX_FRAMES); return; }
+    g_census_frames++;
+    report("census v1 frame %u bb %ux%u cutscene %d world_fog %d caps detail %d scan %d frames %d\n",
+           frame, bb_w, bb_h, g_cutscene, g_world_fog, CENSUS_MAX_DETAIL, CENSUS_MAX_SCAN, CENSUS_MAX_FRAMES);
+}
 static void write_bmp(const char* path, uint32_t w, uint32_t hh) {
     static uint8_t px[1024 * 1024 * 4];
     if (w * hh > 1024 * 1024) return;
@@ -298,9 +385,10 @@ static void dump_frame(void) {
     char path[256];
     g_frame++;
     if (g_report) {
+        census_summary();
         fclose(g_report), g_report = NULL;
         snprintf(path, sizeof path, USM_DIR "frames/f%05u.bmp", g_frame - 1);
-        write_bmp(path, 960, 544);
+        write_bmp(path, SWITCH_SCREEN_W, SWITCH_SCREEN_H);  /* was 960x544, the Vita screen: a crop of ours */
         if (g_last_rt && g_last_rt->fbo) {  /* and the last texture target drawn into, as GL holds it (bottom up) */
             glBindFramebuffer(GL_FRAMEBUFFER, g_last_rt->fbo);
             snprintf(path, sizeof path, USM_DIR "frames/f%05u_rt.bmp", g_frame - 1);
@@ -315,6 +403,7 @@ static void dump_frame(void) {
         next = now + (uint64_t)(g_dump_every * 1e6);
         snprintf(path, sizeof path, USM_DIR "frames/f%05u.txt", g_frame);
         g_report = fopen(path, "w");
+        if (g_report) census_begin(g_frame);
     }
 }
 
@@ -339,6 +428,10 @@ static int s_cur_frame_idx = 0;
 static int s_frame_textures_ready = 0;
 static GLuint s_post_prog = 0;
 static GLuint s_framegen_prog = 0;
+/* The two full-screen passes run every frame: their per-frame uniform locations are looked up once, at link, like
+   program() does for the game's programs (was 10 glGetUniformLocation string lookups per frame in Mesa). Samplers,
+   u_inv_res and u_blend never change and are set once there too. */
+static GLint s_post_fxaa = -1, s_post_sharpen = -1, s_fg_fxaa = -1, s_fg_sharpen = -1;
 
 static GLuint compile_quad_shader(GLenum type, const char* src) {
     GLuint s = glCreateShader(type);
@@ -427,7 +520,7 @@ static void init_post_shaders(void) {
         "    float lMin = min(lM, min(min(lN, lS), min(lW, lE)));\n"
         "    float lMax = max(lM, max(max(lN, lS), max(lW, lE)));\n"
         "    float contrast = clamp(min(lMin, 2.0 - lMax) / max(lMax, 0.01), 0.0, 1.0);\n"
-        "    float strength = (u_sharpen_mode == 2) ? 0.35 : 0.20;\n"
+        "    float strength = u_sharpen_mode == 3 ? 0.50 : u_sharpen_mode == 2 ? 0.35 : 0.20;\n"
         "    float weight = -sqrt(contrast) * strength;\n"
         "    vec3 sharp = (color + weight * (n + s + w + e)) / (1.0 + 4.0 * weight);\n"
         "    return clamp(sharp, 0.0, 1.0);\n"
@@ -502,6 +595,21 @@ static void init_post_shaders(void) {
     glLinkProgram(s_framegen_prog);
     glDeleteShader(v2);
     glDeleteShader(f2);
+
+    const float inv_w = 1.0f / (float)SWITCH_SCREEN_W, inv_h = 1.0f / (float)SWITCH_SCREEN_H;
+    glUseProgram(s_post_prog);  /* called from present_, which ends in gc_reset: the state cache is not left stale */
+    glUniform1i(glGetUniformLocation(s_post_prog, "u_tex"), 0);
+    glUniform2f(glGetUniformLocation(s_post_prog, "u_inv_res"), inv_w, inv_h);
+    s_post_fxaa = glGetUniformLocation(s_post_prog, "u_fxaa_level");
+    s_post_sharpen = glGetUniformLocation(s_post_prog, "u_sharpen_mode");
+    glUseProgram(s_framegen_prog);
+    glUniform1i(glGetUniformLocation(s_framegen_prog, "u_tex_cur"), 0);
+    glUniform1i(glGetUniformLocation(s_framegen_prog, "u_tex_prev"), 1);
+    glUniform2f(glGetUniformLocation(s_framegen_prog, "u_inv_res"), inv_w, inv_h);
+    glUniform1f(glGetUniformLocation(s_framegen_prog, "u_blend"), 0.5f);
+    s_fg_fxaa = glGetUniformLocation(s_framegen_prog, "u_fxaa_level");
+    s_fg_sharpen = glGetUniformLocation(s_framegen_prog, "u_sharpen_mode");
+    glUseProgram(0);
 }
 
 static void ensure_frame_textures(uint32_t w, uint32_t h) {
@@ -525,8 +633,7 @@ static void present_(void) {
     /* Clean quit check: if in-game quit flag is set, cleanly exit immediately */
     if (rc_guest && LD8(0x95c178) != 0) {
         vlog("present_: in-game quit flag set (0x95c178=1) -> exiting cleanly to Horizon OS\n");
-        options_menu_cleanup();
-        svcExitProcess();
+        usm_exit_cleanly();
     }
 
     uint64_t t = armTicksToNs(armGetSystemTick()) / 1000ull;
@@ -535,6 +642,10 @@ static void present_(void) {
     s_last_real_us = t;
 
     pace();
+    {
+        uint64_t slept = present_now_us() - t;
+        g_cap_us += slept, g_present_us += slept;
+    }
 
     int cap = options_get_fps_cap();
     int fg = options_get_frame_gen();
@@ -550,6 +661,16 @@ static void present_(void) {
         eglSwapInterval(s_display, vsync ? 1 : 0);
     }
 
+    /* FRAME GENERATION: one blended frame per 3 real ones, 30 real + 10 generated = 40 presented.
+       Order matters. The generated frame is a mix of the previous real frame and this one, so in time it sits
+       between them: it has to reach the screen BEFORE this real frame. It used to be swapped after it, so every
+       3rd frame the picture stepped back halfway to the previous frame and then jumped forward again (judder).
+       Now: blend(prev, cur), swap, then this frame. This frame reaches the screen one swap later on those frames;
+       that is the cost of showing an in-between frame at all.
+       Not while the overlay menu is open: the generated frame would have to redraw the whole menu a second time,
+       and skipping that redraw makes the menu flicker, since the frame-gen pass covers the screen. The FPS
+       counter, drawn when the menu is closed, is a single rect and line, so it stays on generated frames. */
+    int should_gen = 0;
     if (need_post_or_fg) {
         ensure_frame_textures(SWITCH_SCREEN_W, SWITCH_SCREEN_H);
 
@@ -560,19 +681,52 @@ static void present_(void) {
         glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, SWITCH_SCREEN_W, SWITCH_SCREEN_H);
         s_frame_textures_ready++;
 
-        /* If Post-Processing (FXAA or Sharpening) is active, pass through s_post_prog */
-        if ((fxaa > 0 || sharp > 0) && s_post_prog) {
+        if (fg > 0 && s_frame_textures_ready >= 2 && s_framegen_prog && s_post_prog && !options_menu_is_open()) {
+            static int s_fg_counter = 0;
+            s_fg_counter = (s_fg_counter + 1) % 3;
+            should_gen = s_fg_counter == 0;
+        }
+
+        glViewport(0, 0, SWITCH_SCREEN_W, SWITCH_SCREEN_H);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_BLEND);
+        glDisable(GL_SCISSOR_TEST);
+        glBindVertexArray(g_main_vao);
+
+        if (should_gen) {
+            /* the in-between frame first: cur on unit 0, prev on unit 1 */
+            glUseProgram(s_framegen_prog);
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, s_frame_textures[s_cur_frame_idx ^ 1]);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, s_frame_textures[s_cur_frame_idx]);
+            glUniform1i(s_fg_fxaa, fxaa);
+            glUniform1i(s_fg_sharpen, sharp);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+
+            options_menu_render(SWITCH_SCREEN_W, SWITCH_SCREEN_H);  /* FPS counter only: the menu is closed */
+            if (g_main_vao) glBindVertexArray(g_main_vao);
+            gc_reset();
+            timed_swap();
+
+            /* the backbuffer is undefined after the swap: this frame is redrawn from its texture below */
             glViewport(0, 0, SWITCH_SCREEN_W, SWITCH_SCREEN_H);
             glDisable(GL_DEPTH_TEST);
             glDisable(GL_CULL_FACE);
             glDisable(GL_BLEND);
             glDisable(GL_SCISSOR_TEST);
-            glUseProgram(s_post_prog);
-            glUniform1i(glGetUniformLocation(s_post_prog, "u_tex"), 0);
-            glUniform2f(glGetUniformLocation(s_post_prog, "u_inv_res"), 1.0f / (float)SWITCH_SCREEN_W, 1.0f / (float)SWITCH_SCREEN_H);
-            glUniform1i(glGetUniformLocation(s_post_prog, "u_fxaa_level"), fxaa);
-            glUniform1i(glGetUniformLocation(s_post_prog, "u_sharpen_mode"), sharp);
             glBindVertexArray(g_main_vao);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, s_frame_textures[s_cur_frame_idx]);
+        }
+
+        /* This real frame through the post pass. With FXAA and sharpening both off it is a plain copy, needed
+           only after a generated frame (the backbuffer still holds the frame otherwise). */
+        if ((fxaa > 0 || sharp > 0 || should_gen) && s_post_prog) {
+            glUseProgram(s_post_prog);
+            glUniform1i(s_post_fxaa, fxaa);
+            glUniform1i(s_post_sharpen, sharp);
             glDrawArrays(GL_TRIANGLES, 0, 3);
         }
     } else {
@@ -591,56 +745,13 @@ static void present_(void) {
     if (g_main_vao) glBindVertexArray(g_main_vao);
     gc_reset();
 
-    eglSwapBuffers(s_display, s_surface);
-    g_present_us += (armTicksToNs(armGetSystemTick()) / 1000ull) - t;
+    timed_swap();
 
-    /* FRAME GENERATION: Generate at most 10 intermediate frames per second to boost 30 FPS to 40 FPS presentation */
-    int should_gen = 0;
-    if (fg > 0 && s_frame_textures_ready >= 2 && s_framegen_prog) {
-        static int s_fg_counter = 0;
-        s_fg_counter = (s_fg_counter + 1) % 3;
-        /* 1 intermediate frame every 3 real frames -> 10 generated + 30 real = 40 FPS presentation */
-        if (s_fg_counter == 0) {
-            should_gen = 1;
-        }
-    }
-
-    if (should_gen) {
-        glViewport(0, 0, SWITCH_SCREEN_W, SWITCH_SCREEN_H);
-        glDisable(GL_DEPTH_TEST);
-        glDisable(GL_CULL_FACE);
-        glDisable(GL_BLEND);
-        glDisable(GL_SCISSOR_TEST);
-        glUseProgram(s_framegen_prog);
-
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, s_frame_textures[s_cur_frame_idx]);
-        glUniform1i(glGetUniformLocation(s_framegen_prog, "u_tex_cur"), 0);
-
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, s_frame_textures[s_cur_frame_idx ^ 1]);
-        glUniform1i(glGetUniformLocation(s_framegen_prog, "u_tex_prev"), 1);
-
-        glUniform2f(glGetUniformLocation(s_framegen_prog, "u_inv_res"), 1.0f / (float)SWITCH_SCREEN_W, 1.0f / (float)SWITCH_SCREEN_H);
-        glUniform1f(glGetUniformLocation(s_framegen_prog, "u_blend"), 0.5f);
-        glUniform1i(glGetUniformLocation(s_framegen_prog, "u_fxaa_level"), fxaa);
-        glUniform1i(glGetUniformLocation(s_framegen_prog, "u_sharpen_mode"), sharp);
-
-        glBindVertexArray(g_main_vao);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-
-        /* Overlay on generated frame */
-        options_menu_render(SWITCH_SCREEN_W, SWITCH_SCREEN_H);
-        if (g_main_vao) glBindVertexArray(g_main_vao);
-        gc_reset();
-
-        eglSwapBuffers(s_display, s_surface);
-    }
-
+    /* No clear after the swap: the game's own clear_ clears the backbuffer at the start of every frame, so a
+       full colour + depth + stencil clear here (30+ times a second) bought nothing. If a stale frame ever shows
+       through (first frame after a resolution change, a movie, a loading screen), this clear was load-bearing. */
     glDisable(GL_SCISSOR_TEST);
     glColorMask(1, 1, 1, 1), glDepthMask(1), glStencilMask(0xff);
-    glClearColor(0, 0, 0, 1);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
     gc_reset();
 }
 
@@ -711,11 +822,14 @@ static void dxt1_decode(const uint8_t* p, uint32_t w, uint32_t h, uint8_t* out) 
 }
 static int g_texmax = -1;
 static void texmax_load(void);
+static uint32_t base_of(const Res* r);
 uint64_t g_tex_live;  /* bytes of texture levels held by GL (the report) */
-/* World textures (DXT1 with levels) go up as they are, one level the size cap picks: the GPU reads DXT1, no decoding on this
-   thread. shortcut: no mip chain, because vitaGL's compressed level > 0 path crashes on the Vita in sceClibMspaceRealloc (v1.2
-   dumps, gpu_alloc_compressed_texture); a chain needs our own allocation and swizzle, if far textures shimmer too much.
-   ux0:data/usm/dxt_native.txt: 1 = the cap's level, 2 = one smaller (default), 3 = two smaller, 0 = the old decoded 16-bit ones */
+/* World textures (DXT1 with levels) go up as they are, from the level the size cap picks, with the game's own
+   smaller levels after it as the mip chain: the GPU reads DXT1, no decoding on this thread. (The Vita shortcut
+   of uploading one level with no chain does not apply here: vitaGL's compressed level > 0 path crashes on the
+   Vita in sceClibMspaceRealloc, Mesa takes the levels as they come.)
+   ux0:data/usm/dxt_native.txt: 0 = the old decoded 16-bit ones, 1 or more = native (default). Values 2 and 3
+   used to skip extra levels on top of the cap; the cap alone decides now (texture_max.txt is the size knob). */
 static int dxt_skip(void) {
     static int v = -1;
     if (v < 0) {
@@ -731,8 +845,9 @@ static int dxt_skip(void) {
     return v;
 }
 static int dxt_mips(const Res* r) { return dxt_skip() && r->fmt == FMT_DXT1 && r->levels > 1 && !r->cube && !(r->usage & 0x601); }
-/* draw distance (ux0:data/usm/distance.txt, view-depth units; 0 = everything, no fog): static world meshes wholly
-   beyond it are not drawn (gl_draw), and fog fades in over its last 25% so the edge does not show */
+/* draw distance (the overlay View distance row, read live; distance.txt is only the boot copy for the guest
+   clip, draw_distance.h): static world meshes wholly beyond it are not drawn (gl_draw), and fog fades in over
+   its last 25% so the edge does not show */
 static float far_dist(void) {
     return options_get_view_distance();
 }
@@ -769,15 +884,22 @@ static void upload_(Res* r, uint32_t level, const uint8_t* p) {  /* a level, cop
     if (!r->gl) glGenTextures(1, &r->gl);
     glBindTexture(GL_TEXTURE_2D, r->gl);
     memset(r->tp, 0, sizeof r->tp);  /* new storage: its sampler parameters are set again */
-    g_tex_live -= r->gl_bytes, r->gl_bytes = pitch_of(f, w) * rows_of(f, h), g_tex_live += r->gl_bytes;
-    int mips = r->levels > 1;
-    if (is_dxt(f) && !(r->usage & 0x601) && r->levels > 1 && !dxt_mips(r) && upload_dxt_small(f, p, w, h))
-        mips = 0;  /* vitaGL's glGenerateMipmap garbles RGBA5551 on the Vita (rainbow noise past the first mip) */
-    else if (is_dxt(f)) {
+    uint32_t level_bytes = pitch_of(f, w) * rows_of(f, h);
+    if (level <= base_of(r)) g_tex_live -= r->gl_bytes, r->gl_bytes = level_bytes;  /* the base level: the chain's accounting restarts */
+    else r->gl_bytes += level_bytes;  /* a mip level on top of the base */
+    g_tex_live += level_bytes;
+    int mips = r->levels > 1, dxt_chain = 0;
+    if (is_dxt(f) && !(r->usage & 0x601) && r->levels > 1 && !dxt_mips(r) && upload_dxt_small(f, p, w, h)) {
+        /* the decoded texture generates its chain below: the RGBA5551 garbling past the first mip was vitaGL's, not Mesa's */
+    } else if (is_dxt(f)) {
         GLenum gf = f == FMT_DXT1 ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
                   : f <= 0x33545844u ? GL_COMPRESSED_RGBA_S3TC_DXT3_EXT : GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
-        glCompressedTexImage2D(GL_TEXTURE_2D, 0, gf, w, h, 0, pitch_of(f, w) * rows_of(f, h), p);
-        mips = 0;
+        uint32_t base = base_of(r), gl_level = level >= base ? level - base : 0;  /* the capped base is GL level 0, the game's own levels follow */
+        glCompressedTexImage2D(GL_TEXTURE_2D, gl_level, gf, w, h, 0, pitch_of(f, w) * rows_of(f, h), p);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)gl_level);  /* the defined chain is exactly the levels uploaded so far: never incomplete */
+        if (gl_level == 0) r->uploaded = 1;  /* the base (or the full-size fallback): the chain restarts here */
+        else if (r->uploaded & 1) r->uploaded |= 2;  /* a level past the base landed: mip filtering may begin */
+        mips = 0, dxt_chain = 1;
     } else
         switch (f) {
         case 21: case 22: {  /* A8R8G8B8, X8R8G8B8: BGRA bytes */
@@ -827,7 +949,7 @@ static void upload_(Res* r, uint32_t level, const uint8_t* p) {  /* a level, cop
             return;
         }
     if (mips) glGenerateMipmap(GL_TEXTURE_2D);
-    r->uploaded = 1 | (mips ? 2 : 0);
+    if (!dxt_chain) r->uploaded = 1 | (mips ? 2 : 0);  /* the native DXT branch sets uploaded itself, per level */
 }
 
 static GLenum wrap(uint32_t a) { return a == 2 || a == 5 ? GL_MIRRORED_REPEAT : a == 3 || a == 4 ? GL_CLAMP_TO_EDGE : GL_REPEAT; }
@@ -842,11 +964,11 @@ __attribute__((hot)) static void bind_textures(void) {
         if (plain) continue;
         const uint32_t* s = st.ss[i];
         int lin = s[6] >= 2, mip = r->uploaded & 2 ? s[7] : 0;
-        uint32_t tp[4] = {s[5] >= 2 ? GL_LINEAR : GL_NEAREST,
+        uint32_t tp[5] = {s[5] >= 2 ? GL_LINEAR : GL_NEAREST,
                           mip == 0 ? (lin ? GL_LINEAR : GL_NEAREST)
                           : mip == 1 ? (lin ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST)
                                      : (lin ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR),
-                          wrap(s[1]), wrap(s[2])};
+                          wrap(s[1]), wrap(s[2]), aniso_of(s[10])};  /* s[10] is D3DSAMP_MAXANISOTROPY (12 is ELEMENTINDEX) */
         if (g_gc_off || memcmp(r->tp, tp, sizeof tp)) {  /* kept per texture: they belong to it, not to the unit */
             UNIT();
             memcpy(r->tp, tp, sizeof tp);
@@ -854,6 +976,7 @@ __attribute__((hot)) static void bind_textures(void) {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, tp[1]);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, tp[2]);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, tp[3]);
+            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, (float)tp[4]);
         }
 #undef UNIT
     }
@@ -1001,19 +1124,40 @@ static GLuint compile(GLenum type, const char* src) {
     }
     return s;
 }
-/* Linked programs persist on the memory card (as in mk_wiita): ux0:data/usm/shadercache/<hash of both sources>.bin,
-   so a shader compiles once ever instead of stalling 1-3 s every launch. A changed translator changes the source and
-   so the name. ux0:data/usm/no-shader-cache.txt turns it off. */
-#define CACHE_DIR USM_DIR "shadercache"
-#ifdef __vita__
+/* Linked programs persist (as in mk_wiita): sdmc:/switch/usm/shadercache/<hash of both sources>.bin, so a shader
+   compiles once ever instead of stalling 1-3 s every launch and hitching on first use in play. A changed translator
+   changes the source and so the name. */
+/* On the SD card, not save:/ (journaled and small, and the wrong partition under the NRO: handoff 4.1).
+   sdmc:/switch/usm/no-shader-cache.txt turns it off. */
+#define CACHE_DIR USM_SD_DIR "shadercache"
+#define CACHE_OFF_FILE USM_SD_DIR "no-shader-cache.txt"
+/* File layout: a 16-byte header, then the driver's bytes. A binary only loads with the format the driver
+   returned from glGetProgramBinary (the Vita passes 0, which Mesa rejects), and only on the driver that made it:
+   a Mesa update changes the GL_VERSION / GL_RENDERER hash and every stale file is skipped, then overwritten. */
+typedef struct { uint32_t magic, driver, format, n; } CacheHdr;
+#define CACHE_MAGIC 0x42505355u /* "USPB" */
 static int cache_on(void) {
     static int on = -1;
     if (on < 0) {
-        FILE* f = fopen(USM_DIR "no-shader-cache.txt", "rb");
+        FILE* f = fopen(CACHE_OFF_FILE, "rb");
         on = !f;
         if (f) fclose(f);
+        GLint formats = 0;  /* GL 4.1 core has program binaries, but a driver may still offer zero formats */
+        glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &formats);
+        if (on && formats <= 0) on = 0, vlog("gl: driver offers no program binary formats, shader cache off\n");
     }
     return on;
+}
+static uint32_t cache_driver(void) {
+    static uint32_t h;
+    if (!h) {
+        const char* s[2] = {(const char*)glGetString(GL_VERSION), (const char*)glGetString(GL_RENDERER)};
+        h = 2166136261u;
+        for (int i = 0; i < 2; i++)
+            for (const char* p = s[i] ? s[i] : ""; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
+        h |= 1;
+    }
+    return h;
 }
 static void cache_path(char* out, const char* vs, const char* ps) {
     uint64_t h = 1469598103934665603ull;
@@ -1022,16 +1166,19 @@ static void cache_path(char* out, const char* vs, const char* ps) {
     for (const char* s = ps; *s; s++) h = (h ^ (uint8_t)*s) * 1099511628211ull;
     snprintf(out, 128, CACHE_DIR "/%016llx.bin", (unsigned long long)h);
 }
-/* the whole cache is read into memory once (~130 programs, ~200 KB), as mk_wiita preloads its shaders: a program's
-   first use in play then does no memory card I/O on the render thread */
+/* the whole cache is read into memory once (~130 programs, ~200 KB on the Vita), as mk_wiita preloads its shaders: a
+   program's first use in play then does no card I/O on the render thread. The Switch calls it from init_, at boot */
 typedef struct { char name[24]; void* d; long n; } CacheEnt;
 static CacheEnt* g_cache;
 static int g_ncache = -1;
 static void cache_preload(void) {
+    if (g_ncache >= 0) return;
     g_ncache = 0;
+    if (!cache_on()) return;
+    uint64_t t0 = now_us();
     DIR* dir = opendir(CACHE_DIR);
     if (!dir) return;
-    int cap = 0;
+    int cap = 0, stale = 0;
     for (struct dirent* e; (e = readdir(dir));) {
         if (strlen(e->d_name) >= sizeof g_cache->name) continue;
         char path[128];
@@ -1043,6 +1190,11 @@ static void cache_preload(void) {
         fseek(f, 0, SEEK_SET);
         void* d = n > 0 ? malloc(n) : NULL;
         if (d && fread(d, 1, n, f) == (size_t)n) {
+            const CacheHdr* hd = d;  /* a torn or foreign file is skipped here, not handed to the driver */
+            if (n < (long)sizeof *hd || hd->magic != CACHE_MAGIC || hd->driver != cache_driver() || hd->n != (uint32_t)(n - sizeof *hd)) {
+                stale++, free(d), fclose(f);
+                continue;
+            }
             if (g_ncache == cap) g_cache = realloc(g_cache, (cap = cap ? 2 * cap : 256) * sizeof *g_cache);
             CacheEnt* c = &g_cache[g_ncache++];
             strcpy(c->name, e->d_name), c->d = d, c->n = n, d = NULL;
@@ -1051,7 +1203,7 @@ static void cache_preload(void) {
         fclose(f);
     }
     closedir(dir);
-    vlog("gl: %d cached programs preloaded\n", g_ncache);
+    vlog("gl: %d cached programs preloaded (%d stale skipped) in %.1f ms\n", g_ncache, stale, (now_us() - t0) / 1000.0);
 }
 static int cache_load(GLuint pr, const char* path) {
     if (!*path || !cache_on()) return 0;
@@ -1059,33 +1211,41 @@ static int cache_load(GLuint pr, const char* path) {
     const char* name = strrchr(path, '/') + 1;
     for (int i = 0; i < g_ncache; i++)
         if (!strcmp(g_cache[i].name, name)) {
-            glProgramBinary(pr, 0, g_cache[i].d, (GLsizei)g_cache[i].n);
+            const CacheHdr* hd = g_cache[i].d;
+            glProgramBinary(pr, hd->format, hd + 1, (GLsizei)hd->n);
+            GLint ok = 0;  /* a refused binary leaves the program unlinked: the caller compiles into the same object */
+            glGetProgramiv(pr, GL_LINK_STATUS, &ok);
+            if (!ok) vlog("gl: cached program %s refused by the driver, compiling\n", name);
             free(g_cache[i].d), g_cache[i] = g_cache[--g_ncache];  /* used once: a program is made once per run */
-            return 1;
+            return ok;
         }
     return 0;
 }
 static void cache_save(GLuint pr, const char* path) {
     if (!*path || !cache_on()) return;
-    GLint n = 0;
+    GLint n = 0, linked = 0;
+    glGetProgramiv(pr, GL_LINK_STATUS, &linked);
     glGetProgramiv(pr, GL_PROGRAM_BINARY_LENGTH, &n);
-    if (n <= 0) return;
-    void* d = malloc(n + 64);
+    if (!linked || n <= 0) return;
+    CacheHdr* hd = malloc(sizeof *hd + n + 64);
     GLsizei w = 0;
     GLenum fmt = 0;
-    glGetProgramBinary(pr, n + 64, &w, &fmt, d);
+    glGetProgramBinary(pr, n + 64, &w, &fmt, hd + 1);
     if (w > 0) {
         mkdir(CACHE_DIR, 0777);
-        FILE* f = fopen(path, "wb");
-        if (f) fwrite(d, 1, w, f), fclose(f);
+        hd->magic = CACHE_MAGIC, hd->driver = cache_driver(), hd->format = fmt, hd->n = (uint32_t)w;
+        char tmp[136];  /* written whole, then renamed over: a crash mid-write never leaves a torn .bin */
+        snprintf(tmp, sizeof tmp, "%s.tmp", path);
+        FILE* f = fopen(tmp, "wb");
+        if (f) {
+            int ok = fwrite(hd, 1, sizeof *hd + w, f) == sizeof *hd + (size_t)w;
+            ok &= fclose(f) == 0;
+            if (ok) remove(path), ok = rename(tmp, path) == 0;
+            if (!ok) remove(tmp);
+        }
     }
-    free(d);
+    free(hd);
 }
-#else  /* vpc: no program binaries */
-static void cache_path(char* out, const char* vs, const char* ps) { (void)vs, (void)ps, *out = 0; }
-static int cache_load(GLuint pr, const char* path) { (void)pr, (void)path; return 0; }
-static void cache_save(GLuint pr, const char* path) { (void)pr, (void)path; }
-#endif
 static Prog* program(const Key* k) {
     /* every draw comes here (the map alternates two programs a draw): with a pixel shader the Key is its 6 header words,
        fp is unset. Hashing all 192 bytes one at a time was 10 ms in heavy frames */
@@ -1127,6 +1287,7 @@ static Prog* program(const Key* k) {
             return NULL;
         }
         glAttachShader(pr, v), glAttachShader(pr, f);
+        if (*bin) glProgramParameteri(pr, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
         for (int i = 0; i < 16; i++) {
             char n[8];
             snprintf(n, sizeof n, "i%d", i);
@@ -1284,6 +1445,135 @@ uint64_t g_dt[5];  /* draw_'s sections, render thread (the report; every 8th dra
 static GLuint g_client_vbo = 0;
 static GLuint g_client_ibo = 0;
 
+/* Census detail for one draw (see census_begin). Render thread, dump frames
+   only. Every read is bounds-checked against the command or the buffer copy:
+   the plain report's first-four-vertices read is not, and a census that
+   crashes on the draw it was meant to explain is worse than none. A GPU
+   buffer whose host copy is gone, or indices outside the buffer, log as
+   pos=none rather than a guess. */
+static const uint8_t* census_stream(const DrawCmd* d, uint32_t cmd_size, uint32_t sn, uint32_t* stride, uint64_t* avail) {
+    if (d->client) {
+        if (!d->data[sn] || d->data[sn] >= cmd_size) return NULL;
+        *stride = d->stride[sn], *avail = cmd_size - d->data[sn];
+        return (const uint8_t*)d + d->data[sn];
+    }
+    Res* vb = st.vb[sn] ? res(st.vb[sn]) : NULL;
+    if (!vb || !vb->bits[0] || st.vboff[sn] >= vb->size) return NULL;
+    *stride = st.vbstride[sn], *avail = vb->size - st.vboff[sn];
+    return (const uint8_t*)vb->bits[0] + st.vboff[sn];
+}
+static int census_read(const DrawCmd* d, uint32_t cmd_size, const Elem* e, uint32_t v, int comp, float* out) {
+    uint32_t stride;
+    uint64_t avail;
+    const uint8_t* q = census_stream(d, cmd_size, e->stream & 15, &stride, &avail);
+    if (!q || !stride) return 0;
+    uint64_t o = (uint64_t)v * stride + e->off;
+    if (o + (uint64_t)comp * 4 > avail) return 0;
+    memcpy(out, q + o, (size_t)comp * 4);  /* streams need not be float-aligned */
+    return 1;
+}
+/* the vertex the i-th drawn index names; 0 when the index data is not readable */
+static int census_vertex(const DrawCmd* d, uint32_t cmd_size, int count, int i, uint32_t* v) {
+    if (d->idx < 0) { *v = (d->client ? 0 : d->base) + (uint32_t)i; return 1; }
+    uint32_t isz = d->idx32 ? 4 : 2;
+    const uint8_t* q;
+    if (d->client) {
+        if ((uint64_t)(uint32_t)d->idx + (uint64_t)count * isz > cmd_size) return 0;
+        q = (const uint8_t*)d + d->idx;
+    } else {
+        Res* ib = st.ib ? res(st.ib) : NULL;
+        if (!ib || !ib->bits[0] || (uint64_t)(uint32_t)d->idx + (uint64_t)count * isz > ib->size) return 0;
+        q = (const uint8_t*)ib->bits[0] + d->idx;
+    }
+    uint32_t x;
+    if (d->idx32) memcpy(&x, q + (size_t)i * 4, 4);
+    else { uint16_t h; memcpy(&h, q + (size_t)i * 2, 2); x = h; }
+    *v = (d->client ? 0 : d->base) + x;  /* client indices were rebased at record time */
+    return 1;
+}
+static void census_bounds_line(const char* tag, const CensusBounds* b) {
+    if (!b->n) { report(" %s=none", tag); return; }
+    report(" %s[%u]=", tag, b->n);
+    for (int i = 0; i < b->comp; i++) report("%s%.3f..%.3f", i ? "," : "", b->lo[i], b->hi[i]);
+    if (b->bad) report(" %s_bad=%u", tag, b->bad);
+}
+static void census_draw(const DrawCmd* d, uint32_t cmd_size, int count, const Elem* e, int ne, int rhw, uint32_t vs, int prog) {
+    uint32_t ord = g_census_ordinal++;
+    int32_t sc[4], vp[4] = {(int32_t)st.viewport[0], (int32_t)st.viewport[1], (int32_t)st.viewport[2], (int32_t)st.viewport[3]};
+    memcpy(sc, st.scissor, sizeof sc);
+    int cls = census_classify(rhw, to_backbuffer(), vs != 0, main_view(&st), st.rs[52] != 0,
+                              census_scissor_restrictive(st.rs[174] != 0, sc, vp));
+    g_census_n[cls]++;
+    /* one clip sample per shader, class, view and scissor: the same shader
+       draws the city and a comic panel with different constants */
+    int sample = 0, seen = 0;
+    for (int i = 0; i < g_census_seen_n; i++)
+        seen |= g_census_seen[i].vs == vs && g_census_seen[i].cls == cls && g_census_seen[i].vpw == st.viewport[2] &&
+                g_census_seen[i].vph == st.viewport[3] && !memcmp(g_census_seen[i].sc, sc, sizeof sc);
+    if (!seen && g_census_seen_n < CENSUS_MAX_VS_SAMPLES) {
+        sample = 1;
+        g_census_seen[g_census_seen_n].vs = vs, g_census_seen[g_census_seen_n].cls = cls;
+        g_census_seen[g_census_seen_n].vpw = st.viewport[2], g_census_seen[g_census_seen_n].vph = st.viewport[3];
+        memcpy(g_census_seen[g_census_seen_n].sc, sc, sizeof sc);
+        g_census_seen_n++;
+    }
+    if (!census_detailed(cls) && !sample) return;
+    if (g_census_detail >= CENSUS_MAX_DETAIL) { g_census_trunc++; return; }
+    g_census_detail++;
+
+    const Elem *pos = NULL, *uv = NULL;
+    for (int i = 0; i < ne; i++) {
+        if (!pos && (e[i].usage == 9 || e[i].usage == 0) && (e[i].type == 2 || e[i].type == 3)) pos = &e[i];
+        if (!uv && e[i].usage == 5 && e[i].index == 0 && e[i].type >= 1 && e[i].type <= 3) uv = &e[i];
+    }
+    CensusBounds pb = {0}, ub = {0};
+    int scan = count < CENSUS_MAX_SCAN ? count : CENSUS_MAX_SCAN, unread = 0;
+    for (int i = 0; i < scan; i++) {
+        uint32_t v;
+        float f[4];
+        if (!census_vertex(d, cmd_size, count, i, &v)) { unread = 1; break; }
+        if (pos && census_read(d, cmd_size, pos, v, pos->type == 3 ? 4 : 3, f))
+            census_bounds_add(&pb, f, pos->type == 3 ? 4 : 3);
+        if (uv && census_read(d, cmd_size, uv, v, 2, f)) census_bounds_add(&ub, f, 2);
+    }
+    report("census #%u %s prim %u n %u count %d %s to %s %x %ux%u bb %ux%u vp %d,%d %dx%d scissor %u %d,%d,%d,%d"
+           " stencil %u z %u/%u fog %u blend %u vs %08x ps %08x fvf %x decl %x prog %d icon %u cut %d worldfog %d%s%s",
+           ord, census_name(cls), d->prim, d->n, count, d->client ? "client" : "gpu", to_backbuffer() ? "bb" : "rt",
+           st.rt[0], g_bw, g_bh, bb_w, bb_h, vp[0], vp[1], vp[2], vp[3], st.rs[174], sc[0], sc[1], sc[2], sc[3],
+           st.rs[52], st.rs[7], st.rs[14], st.rs[28], st.rs[27], vs, st.ps, st.fvf, st.decl, prog, d->icon,
+           g_cutscene, g_world_fog, count > scan ? " scan_trunc" : "", unread ? " idx_unreadable" : "");
+    census_bounds_line("pos", &pb);
+    census_bounds_line("uv", &ub);
+    for (int i = 0; i < 4; i++) {
+        Res* r = st.tex[i] ? res(st.tex[i]) : NULL;
+        if (r) report(" t%d=%x %ux%u fmt %u usage %x lv %u%s", i, st.tex[i], r->w, r->h, r->fmt, r->usage, r->levels,
+                      r->fbo ? " rt" : "");
+    }
+    report("\n");
+    if (!sample) return;
+    if (vs) {
+        /* cg_wrow proves the clip-w register only; too_far already assumes the
+           x/y rows sit 3 and 2 below it, so all four are logged raw and the
+           reader checks that assumption instead of inheriting it */
+        int row = cg_wrow(obj_copy(vs, NULL));
+        report("census-clip #%u vs %08x wrow %d", ord, vs, row);
+        if (row >= 3 && row < 256)
+            for (int r = row - 3; r <= row; r++) {
+                float f[4];
+                memcpy(f, st.vsc[r], sizeof f);
+                report(" c%d=%.6g,%.6g,%.6g,%.6g", r, f[0], f[1], f[2], f[3]);
+            }
+        report("\n");
+    } else if (!rhw) {  /* fixed function: the guest's own view and projection */
+        report("census-clip #%u ffp", ord);
+        for (int t = 2; t <= 3; t++) {
+            report(" %s=", t == 2 ? "view" : "proj");
+            for (int i = 0; i < 16; i++) report("%s%.6g", i ? "," : "", st.transform[t][i]);
+        }
+        report("\n");
+    }
+}
+
 __attribute__((hot)) static void draw_(const DrawCmd* d, uint32_t cmd_size) {
     GLenum mode;
     int count = count_of(d->prim, d->n, &mode);
@@ -1427,6 +1717,7 @@ __attribute__((hot)) static void draw_(const DrawCmd* d, uint32_t cmd_size) {
                 break;
             }
         report("\n");
+        if (g_census_on) census_draw(d, cmd_size, count, e, ne, rhw, vs, p ? p->id : -1);
     }
     if (!p) return;
 #ifdef USM_DEBUG
@@ -1595,15 +1886,13 @@ static void* watchdog(void* arg) {
         /* Check if in-game quit flag was set by game menu */
         if (rc_guest && LD8(0x95c178) != 0) {
             vlog("watchdog: detected in-game quit flag set (0x95c178=1) -> exiting cleanly to Horizon OS\n");
-            options_menu_cleanup();
-            svcExitProcess();
+            usm_exit_cleanly();
         }
         if (g_presents != last) { last = g_presents, quiet = 0; continue; }
         if (++quiet >= 3) {
             if (rc_guest && LD8(0x95c178) != 0) {
                 vlog("watchdog: quit detected with stalled render -> exiting cleanly to Horizon OS\n");
-                options_menu_cleanup();
-                svcExitProcess();
+                usm_exit_cleanly();
             }
             if (quiet == 4 || quiet % 10 == 0)
                 vlog("gl: no Present for %u s: %u frames, %u buffers handed over, game thread %s, render thread on command %d\n",
@@ -1614,6 +1903,9 @@ static void* watchdog(void* arg) {
 }
 static void* render_main(void* arg) {
     (void)arg;
+    Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1u << 1);
+    vlog("gl: render thread pinned to core 1 (rc 0x%x), running on core %u\n",
+         rc, (unsigned)svcGetCurrentProcessorNumber());
     for (;;) {
         sem_wait(&g_sem_job);
         uint64_t t = now_us();
@@ -1729,6 +2021,7 @@ void gl_init(uint32_t bw, uint32_t bh) {
     if (!g_render_started) {
         g_render_started = 1;
         g_recorder = (uint64_t)(uintptr_t)pthread_self();
+        vlog("gl: game thread running on core %u\n", (unsigned)svcGetCurrentProcessorNumber());
         sem_init(&g_sem_done, 0, 1);
         sem_init(&g_sem_job, 0, 0);
         pthread_attr_t attr;
@@ -1788,6 +2081,7 @@ void gl_present(void) {
     push(C_PRESENT, 0);
     flush();
     g_presents++;
+    texhash_present();
 }
 void gl_clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, float z, uint32_t stencil) {
     patch_state();
@@ -1798,27 +2092,24 @@ void gl_clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, fl
     memcpy(&q[3], &z, 4);
     if (nr) memcpy(q + 6, H(rects), 16 * nr);
 }
-/* Texture size cap (PS2-like; ux0:data/usm/texture_max.txt, default 256, 0 = full size): a texture the game gives
+/* Texture size cap (PS2-like; ux0:data/usm/texture_max.txt, default 512, 0 = full size): a texture the game gives
    smaller levels for (world textures; not single-level UI art, fonts, render targets or dynamic ones) goes up from
-   the first level that fits, and that level becomes GL level 0. 4-16x less texture memory and GPU bandwidth for big
-   ones. DXT textures also go through upload_dxt_small. */
+   the first level that fits, that level becomes GL level 0, and the levels after it follow as its mip chain. */
 static void texmax_load(void) {
     if (g_texmax >= 0) return;
-    g_texmax = 256;
+    g_texmax = 512;
     FILE* f = fopen(USM_DIR "texture_max.txt", "r");
     if (f) {
-        if (fscanf(f, "%d", &g_texmax) != 1) g_texmax = 256;
+        if (fscanf(f, "%d", &g_texmax) != 1) g_texmax = 512;
         fclose(f);
     }
-    vlog("gl: textures capped at %d, DXT ones at half that (texture_max.txt; 0 = full size)\n", g_texmax);
+    vlog("gl: textures capped at %d (texture_max.txt; 0 = full size)\n", g_texmax);
 }
 static uint32_t base_of(const Res* r) {
     texmax_load();
     if (!g_texmax || r->cube || r->usage & 0x601 || r->levels <= 1) return 0;
     uint32_t b = 0;
     while (b + 1 < r->levels && b < 15 && ((r->w >> b) > (uint32_t)g_texmax || (r->h >> b) > (uint32_t)g_texmax)) b++;
-    if (dxt_mips(r))
-        for (int i = 1; i < dxt_skip() && b + 1 < r->levels && (r->w >> (b + 1)) >= 8 && (r->h >> (b + 1)) >= 8; i++) b++;
     return b;
 }
 static void upload_level(Res* r, uint32_t b) {
@@ -1835,8 +2126,12 @@ static void upload_level(Res* r, uint32_t b) {
     g_uploads++, g_upload_us += now_us() - t;
 }
 void gl_upload(Res* r, uint32_t level) {
+    if (level == 0) texhash_note(r, 0);  /* before the cap, and before the cube return so a cube is counted */
     if (r->cube || level >= 16 || !r->bits[level]) return;
-    if (level == base_of(r)) upload_level(r, level);
+    uint32_t b = base_of(r);
+    if (level == b) upload_level(r, level);
+    else if (level > b && is_dxt(r->fmt) && (r->fmt != FMT_DXT1 || (r->usage & 0x601) || dxt_skip()))
+        upload_level(r, level);  /* a mip level of a native DXT texture: it follows the base into the chain (the decoded DXT1 path keeps its single level) */
 }
 void gl_free(Res* r) { *(Res**)push(C_FREE, sizeof(Res*)) = r; }
 uint32_t gl_mem_free_mb(int ram) {
@@ -2152,7 +2447,7 @@ void gl_draw(uint32_t prim, uint32_t n, const uint8_t* up, uint32_t up_stride, c
     for (int i = 0; i < 4; i++) {
         Res* r = m->tex[i] ? res(m->tex[i]) : NULL;
         if (r && !r->sent && !r->cube && r->bits[0] && !(r->usage & 1))  /* its capped level never came: full size */
-            upload_level(r, 0);
+            texhash_note(r, 1), upload_level(r, 0);  /* the instrument first: the drop below frees level 0 */
         if (r && r->sent && !r->dropped && !r->cube && r->pool == 1 && !(r->usage & 0x201)) res_drop_bits(r);
     }
     RT(3);

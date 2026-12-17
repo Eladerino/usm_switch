@@ -5,6 +5,7 @@
 
 #include "usm_switch.h"
 #include "switch_util.h"
+#include "draw_distance.h"
 
 #define S(i) ((char*)H(ARG(i)))
 
@@ -28,15 +29,23 @@ static pthread_mutex_t g_reg_m = PTHREAD_MUTEX_INITIALIZER;
 static RegVal* reg_find(const char* path);
 static void reg_defaults(void);
 static int g_reg_dirty;
-static void reg_save(void);
+static int reg_save(void);
 static void reg_load(void) {
     if (g_nreg >= 0) return;
     g_nreg = 0;
+    file_recover(REG_FILE);
     FILE* f = fopen(REG_FILE, "r");
     if (!f) f = fopen("romfs:/registry.txt", "r");
     if (!f) { reg_defaults(); reg_save(); return; }
     char line[800];
     while (g_nreg < 256 && fgets(line, sizeof line, f)) {
+        if (!strchr(line, '\n') && !feof(f)) {  /* longer than the buffer: skip all of it, a split would parse
+                                                   the tail as a second, garbage entry */
+            int ch;
+            while ((ch = fgetc(f)) != EOF && ch != '\n') {}
+            vlog("registry: skipped an overlong line\n");
+            continue;
+        }
         RegVal* v = &g_reg[g_nreg];
         char* t1 = strchr(line, '\t');
         char* t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
@@ -80,15 +89,16 @@ static void reg_defaults(void) {
     }
     /* ux0:data/usm/language.txt (the Settings menu): 0 English .. 4 Italian, the game's own Settings\Language, read at
        start: its text comes from Data/usm_lt<letter>.usm, which only that language's PC install has. Missing: English */
+    file_recover(USM_DIR "language.txt");  /* the overlay Language row writes it crash-safe; promote a lone .tmp */
     FILE* lf = fopen(USM_DIR "language.txt", "r");
     if (lf) {
         int n = 0;
         if (fscanf(lf, "%d", &n) != 1 || n < 0 || n > 4) n = 0;
         fclose(lf);
-        char file[96];
+        char file[512]; /* a mod path is longer than the old 96 */
         char raw[96];
         snprintf(raw, sizeof raw, "Data/usm_lt%c.usm", "efgsi"[n]);
-        map_path(raw, file, sizeof file);
+        map_path_intent(raw, file, sizeof file, MAP_READ);
         if (!(lf = fopen(file, "r"))) vlog("language: %s is missing, using English\n", file), n = 0;
         else fclose(lf);
         static const char* path = "HKCU\\Software\\Activision\\Ultimate Spider-Man\\Settings\\Language";
@@ -97,6 +107,7 @@ static void reg_defaults(void) {
         if (v) v->type = 4, v->size = 4, memset(v->data, 0, 4), v->data[0] = (uint8_t)n;
     }
     /* sdmc:/switch/usm/resolution.txt ("1280x720"): the 3D resolution, over whatever the Options menu saved (read at start) */
+    file_recover(USM_DIR "resolution.txt");
     FILE* rf = fopen(USM_DIR "resolution.txt", "r");
     if (!rf) rf = fopen("romfs:/resolution.txt", "r");
     unsigned rw, rh;
@@ -115,7 +126,9 @@ static void reg_defaults(void) {
         fclose(rf);
     }
     /* the game's own far clip: Settings\Distance D ends its fog at 100 + 19 D (D 1: 119 m), anything past that is not drawn. A
-       longer distance.txt gets a D reaching past it, so our fog hides the edge; 0 (no fog) turns the clip off */
+       longer distance.txt gets a D reaching past it, so our fog hides the edge; 0 (no fog) turns the clip off. The overlay
+       writes distance.txt when settings are saved (draw_distance.h); a manual file lasts only until the next overlay save */
+    file_recover(USM_DIR "distance.txt");
     FILE* df = fopen(USM_DIR "distance.txt", "r");
     float view = 120;
     if (df) {
@@ -123,10 +136,17 @@ static void reg_defaults(void) {
         fclose(df);
     }
     if (getenv("VPC_FAR")) view = (float)atof(getenv("VPC_FAR"));  /* vpc tests */
+    view = draw_distance_sanitize(view);  /* NaN back to the default, never clip-off by accident */
+    int clip_on = draw_distance_clip_on(view);
+    int guest_d = draw_distance_guest_d(view);  /* clamped 1..255 before the byte store */
     RegVal* clip = reg_find("HKCU\\Software\\Activision\\Ultimate Spider-Man\\Settings\\DistanceClipping");
     RegVal* dist = reg_find("HKCU\\Software\\Activision\\Ultimate Spider-Man\\Settings\\Distance");
-    if (clip) clip->data[0] = view > 0;
-    if (dist) dist->data[0] = view > 120 ? (uint8_t)((view * 1.25f - 100) / 19 + 1) : 1;
+    /* Normalised DWORDs: stale upper bytes or a malformed registry size must
+       not turn a clamped D into a huge guest value. */
+    if (clip) clip->type = 4, clip->size = 4, memset(clip->data, 0, 4), clip->data[0] = (uint8_t)clip_on;
+    if (dist) dist->type = 4, dist->size = 4, memset(dist->data, 0, 4), dist->data[0] = (uint8_t)guest_d;
+    vlog("distance.txt: %.1f m, Distance D %d, clip %s, guest clip end %d m\n",
+         view, guest_d, clip_on ? "on" : "off", draw_distance_guest_clip_end(guest_d));
     /* pad bindings (the 3rd slot of each action, code | 3 << 16) for the actions USM.exe leaves without one, so the
        Switch gamepad drives all actions:
        Button 1 (0x15): Jump
@@ -181,17 +201,24 @@ static void reg_defaults(void) {
         g_reg_dirty = 1;
     }
 }
-static void reg_save(void) {
-    FILE* f = fopen(REG_FILE, "w");
-    if (!f) return;
-    g_reg_dirty = 0;
+/* 1 when registry.txt was written. On failure the table stays dirty, so the next flush tries again */
+static int reg_save(void) {
+    char tmp[64];
+    FILE* f = file_begin(REG_FILE, tmp, sizeof tmp);
+    static int told;
+    if (!f) {
+        if (!told) told = 1, vlog("registry: cannot open %s for writing: settings are not being saved\n", tmp);
+        return 0;
+    }
     for (int i = 0; i < g_nreg; i++) {
         fprintf(f, "%s\t%u\t", g_reg[i].path, g_reg[i].type);
         for (uint32_t k = 0; k < g_reg[i].size; k++) fprintf(f, "%02x", g_reg[i].data[k]);
         fputc('\n', f);
     }
-    fclose(f);
+    if (!file_commit(f, tmp, REG_FILE)) return 0;
+    g_reg_dirty = 0;
     fsdevCommitDevice("save");
+    return 1;
 }
 /* the full path of key h plus sub ("" for none) */
 static int reg_path(uint32_t h, uint32_t sub, char* out) {
@@ -275,8 +302,9 @@ static void RegSetValueExA_(Ctx* c) {  /* (key, name, res, type, data, size) */
             /* the in-game Options choose a resolution too: resolution.txt, which wins at start, follows it */
             unsigned rw, rh;
             if (strstr(p, "Settings\\Resolution") && sscanf((const char*)v->data, "%ux%u", &rw, &rh) == 2 && rw >= 160 && rw <= 1920 && rh >= 90 && rh <= 1080) {
-                FILE* rf = fopen(USM_DIR "resolution.txt", "w");
-                if (rf) fprintf(rf, "%ux%u", rw, rh), fclose(rf);
+                char tmp[64];
+                FILE* rf = file_begin(USM_DIR "resolution.txt", tmp, sizeof tmp);
+                if (rf) fprintf(rf, "%ux%u", rw, rh), file_commit(rf, tmp, USM_DIR "resolution.txt");
             }
             vlog("registry: %s = type %u, %u bytes\n", p, v->type, v->size);
             r = 0;

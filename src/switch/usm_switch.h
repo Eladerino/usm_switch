@@ -2,12 +2,16 @@
    Maps 32-bit guest x86 memory, threads, and Windows/Direct3D shims onto Horizon. */
 #pragma once
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <switch.h>
 
 #include "rt.h"
 
 #define USM_DIR "save:/"
+/* On the SD card, never in save:/ (journaled, small, and the wrong partition under the NRO): log.txt, log_prev.txt,
+   crash.txt and debug.txt (the log gate), rt_switch.c; the shader cache, gl.c */
+#define USM_SD_DIR "sdmc:/switch/usm/"
 
 static inline uint32_t G(const void* p) { return p ? (uint32_t)((uintptr_t)p - (uintptr_t)rc_guest) : 0; }
 static inline void* H(uint32_t a) { return a ? (void*)RC_P(a) : NULL; }
@@ -35,7 +39,20 @@ void apc_run(Ctx* c);
 void vlog(const char* fmt, ...);
 void vcrash(const char* fmt, ...);
 int log_on(void);
+void log_flush(void);
+void reg_flush(void);
 void* guest_alloc(uint32_t n);
+/* util.c: crash-safe whole-file writes. f = file_begin(path, tmp, sizeof tmp); fprintf(f, ...);
+   ok = file_commit(f, tmp, path). Readers call file_recover(path) before fopen. */
+FILE* file_begin(const char* path, char* tmp, unsigned n);
+int file_commit(FILE* f, const char* tmp, const char* path);
+void file_recover(const char* path);
+/* util.c: guest writes mark the save partition dirty; the guest close shims commit only when it is. */
+void save_mark_dirty(void);
+void save_commit_if_dirty(void);
+/* frame-report counters for the close-commit path (util.c) */
+extern uint32_t g_save_commit_calls, g_close_calls;
+extern uint64_t g_save_commit_us;
 
 extern uint32_t g_game_bytes;
 void* game_mem(void* p);

@@ -4,11 +4,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <pthread.h>
 
 #include "usm_switch.h"
 #include "switch_util.h"
+
+/* Set by main(): 1 when running as an NRO (see switch_util.h). Defaults to 0
+   (NSP: saves stay in save:/). */
+int g_save_on_sdmc = 0;
 
 #define CASE_CACHE_SIZE 256
 typedef struct {
@@ -168,7 +173,14 @@ int gformat(char* out, uint32_t n, const char* fmt, uint32_t ap) {
 #undef PUT
 }
 
-void map_path(const char* game, char* out, unsigned n) {
+void map_path(const char* game, char* out, unsigned n) { map_path_intent(game, out, n, MAP_WRITE); }
+
+void map_path_intent(const char* game, char* out, unsigned n, MapIntent intent) {
+    /* Read-only mods overlay first, and only for a read or stat of an
+       indexed Data/ file: a hit also skips the romfs case walk and both
+       stats below. Write and enumerate intent, a miss, and everything
+       outside Data/ keep the routing below exactly as it was. */
+    if (game && mods_override(game, intent, out, n)) return;
     if (!game) {
         if (n) out[0] = 0;
         return;
@@ -179,7 +191,12 @@ void map_path(const char* game, char* out, unsigned n) {
     p[k] = 0;
 
     if (!strncmp(p, "save:/", 6) || !strncmp(p, "romfs:/", 7)) {
-        snprintf(out, n, "%s", p);
+        if (g_save_on_sdmc && !strncmp(p, "save:/", 6)) {
+            /* Already-absolute save path, re-rooted at the SD save dir. */
+            snprintf(out, n, "sdmc:/switch/usm/save/%s", p + 6);
+        } else {
+            snprintf(out, n, "%s", p);
+        }
         if (!strncmp(out, "romfs:/", 7)) resolve_romfs_case(out);
         return;
     }
@@ -198,20 +215,23 @@ void map_path(const char* game, char* out, unsigned n) {
     if (*s == '\0') {
         snprintf(out, n, "save:/");
     } else if (!strncasecmp(s, "save", 4)) {
-        /* User saves stay in emuNAND save:/ */
+        /* User saves: under the NSP they stay in emuNAND save:/; under the NRO they
+           root at sdmc:/switch/usm/save, because the save:/ mounted above is the wrong
+           (empty) partition there and the real saves already sit on the SD card. */
+        const char* root = g_save_on_sdmc ? "sdmc:/switch/usm/save" : "save:";
         if (!strncasecmp(s, "save/", 5)) {
             const char* sub = s + 5;
             char cand[512];
-            snprintf(cand, sizeof cand, "save:/%s", sub);
+            snprintf(cand, sizeof cand, "%s/%s", root, sub);
             struct stat st;
             if (stat(cand, &st) == 0) {
                 snprintf(out, n, "%s", cand);
             } else {
-                /* Check if only the filename (e.g. Save0) exists at save:/Save0 */
+                /* Check if only the filename (e.g. Save0) exists flat under the root */
                 const char* slash = strrchr(sub, '/');
                 const char* fname = slash ? slash + 1 : sub;
                 char flat[512];
-                snprintf(flat, sizeof flat, "save:/%s", fname);
+                snprintf(flat, sizeof flat, "%s/%s", root, fname);
                 if (stat(flat, &st) == 0) {
                     snprintf(out, n, "%s", flat);
                 } else {
@@ -220,7 +240,7 @@ void map_path(const char* game, char* out, unsigned n) {
                 }
             }
         } else {
-            snprintf(out, n, "save:/");
+            snprintf(out, n, "%s/", root);
         }
     } else if (!strcasecmp(s, "settings.ini") || !strcasecmp(s, "resolution.txt") || !strcasecmp(s, "registry.txt")) {
         char cand[512];
@@ -292,3 +312,54 @@ int g_shim_verbose = 0;
 int pipe_skip_unbind(void) { return 0; }
 void pipe_fence_d3d(void) {}
 
+/* Whole-file replace for the port's own small files (settings.ini, registry.txt, resolution.txt). They used to be
+   rewritten in place with fopen("w"): a crash or HOME > Close mid-write left a truncated file, and the loaders then
+   quietly fell back to defaults (rebinds and options lost, no message). Even on the journaled save:/ that can land,
+   because any guest file close commits the partition (shims_kernel32.c / shims_crt.c) while a write is half done.
+   Now: write <path>.tmp in full, then swap it in. Horizon's rename does not replace an existing file, so the old
+   one is removed first; a crash between the two leaves just the complete .tmp, which file_recover promotes on the
+   next read. A crash while the .tmp is written leaves the old file as it was. */
+/* Guest file closes used to commit the save partition unconditionally: fsdevCommitDevice("save") ran on
+   every guest fclose / CloseHandle, so streaming a read-only Data/ file cost an fsFsCommit round trip per
+   close, on a filesystem the closed file was usually not even on. Now the guest write paths mark the
+   partition dirty and the close shims commit only when it is. The port's own explicit commit sites
+   (settings save, registry flush, Reset, the exit helper, the main tail) do not consult this flag and keep
+   committing unconditionally, exactly as before. */
+static int g_save_dirty;
+uint32_t g_save_commit_calls, g_close_calls;  /* the frame report's proof counters */
+uint64_t g_save_commit_us;
+void save_mark_dirty(void) { g_save_dirty = 1; }
+void save_commit_if_dirty(void) {
+    g_close_calls++;
+    if (!g_save_dirty) return;
+    g_save_dirty = 0;
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    fsdevCommitDevice("save");
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    g_save_commit_calls++;
+    g_save_commit_us += (uint64_t)(b.tv_sec - a.tv_sec) * 1000000u + (uint64_t)((b.tv_nsec - a.tv_nsec) / 1000);
+}
+
+FILE* file_begin(const char* path, char* tmp, unsigned n) {
+    snprintf(tmp, n, "%s.tmp", path);
+    return fopen(tmp, "w");
+}
+
+int file_commit(FILE* f, const char* tmp, const char* path) {
+    int ok = !ferror(f);
+    ok &= fclose(f) == 0;
+    if (ok) remove(path), ok = rename(tmp, path) == 0;
+    if (!ok) {
+        remove(tmp);
+        vlog("file: could not write %s\n", path);
+    }
+    return ok;
+}
+
+void file_recover(const char* path) {
+    char tmp[256];
+    struct stat st;
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (stat(path, &st) != 0 && stat(tmp, &st) == 0 && rename(tmp, path) == 0) vlog("file: recovered %s from %s\n", path, tmp);
+}

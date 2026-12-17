@@ -14,6 +14,7 @@
 
 #include "usm_switch.h"
 #include "options_menu.h"
+#include "switch_util.h"
 
 #define IMAGE_SIZE 0x5ea060u
 
@@ -57,7 +58,15 @@ static uint32_t load_exe(void) {
         if (f) vlog("found USM.exe in " USM_DIR "\n");
     }
     if (!f) {
-        vlog("cannot open USM.exe in romfs:/ or " USM_DIR "\n");
+        /* NRO install (README Method B): USM.exe sits next to the NRO in
+           sdmc:/switch/usm/. The NSP build loads from romfs:/ or save:/
+           above; as an NRO, save:/ mounts the NSP title's save data, which
+           never holds USM.exe, so fall back to the SD folder. */
+        f = fopen("sdmc:/switch/usm/USM.exe", "rb");
+        if (f) vlog("found USM.exe in sdmc:/switch/usm/\n");
+    }
+    if (!f) {
+        vlog("cannot open USM.exe in romfs:/, " USM_DIR " or sdmc:/switch/usm/\n");
         return 0;
     }
     fseek(f, 0, SEEK_END);
@@ -110,10 +119,16 @@ static uint32_t load_exe(void) {
     uint32_t entry = base + *(uint32_t*)(file + pe + 40);
     free(file);
 
-    /* Gamepad default button table fix */
+    /* Gamepad default button table fix. Rows are 0x48 bytes, pad slot at +0x40 (device << 16 | code).
+       The 7th row (0x88da38) is CameraCenter: on Vita it was 0x1d (rear touch), but on Switch
+       Center Camera is Button 10 / 0x1e (Right Stick click) and 0x1d is BackButton / Map
+       (shims_misc.c). This table was copied from Vita with the stale 0x1d; Revert to Default on
+       the Controls page (guest 0x587900, saved by 0x587c50) copies this table over the live
+       bindings, so the stale value rebound Center Camera to Left Stick click until the next
+       boot's registry upgrade fixed it again. */
     static const struct { uint32_t row, code; } pad[] = {
         {0x88d888, 0x1a}, {0x88d8d0, 0x19}, {0x88d918, 0x0c}, {0x88d960, 0x0b},
-        {0x88d9a8, 0x06}, {0x88d9f0, 0x05}, {0x88da38, 0x1d}
+        {0x88d9a8, 0x06}, {0x88d9f0, 0x05}, {0x88da38, 0x1e}
     };
     for (unsigned i = 0; i < sizeof pad / sizeof *pad; i++) {
         *(uint32_t*)(image + pad[i].row - base + 0x40) = (3u << 16) | pad[i].code;
@@ -177,9 +192,16 @@ int main(int argc, char* argv[]) {
         info.owner_id = app_id;
         info.save_data_space_id = FsSaveDataSpaceId_User;
 
-        fsCreateSaveDataFileSystem(&attr, &info, &meta);
+        Result crc = fsCreateSaveDataFileSystem(&attr, &info, &meta);
         rc = fsdevMountSaveData("save", app_id, uid);
+        vlog("save: no save data, created it (%08x), mount %08x\n", (unsigned)crc, (unsigned)rc);
     }
+    /* Still unmounted: settings and registry (USM_DIR "save:/") cannot be written this
+       session, said in the log; the overlay's Save row reports the failure instead of
+       claiming success. Game saves are unaffected: under the NRO they root at
+       sdmc:/switch/usm/save (title-ID switch below), and map_path() already falls back
+       to sdmc when save:/ is unmounted. */
+    if (R_FAILED(rc)) vlog("save: NO save partition (%08x): settings and saves will not be kept this session\n", (unsigned)rc);
 
     if (R_SUCCEEDED(rc)) {
         mkdir("save:/Activision", 0777);
@@ -198,6 +220,46 @@ int main(int argc, char* argv[]) {
         mkdir("sdmc:/switch/usm/save/shadercache", 0777);
     }
 
+    /* Runtime NRO-vs-NSP save switch (handoff 4.1, title-ID rule): the save mount above
+       succeeds under the NRO too — it mounts the NSP title's save data, or the forwarder's
+       own empty partition — so the mount result cannot tell us which build this is, and
+       the sdmc fallback in map_path() never fires. Ask the process itself what title it
+       is instead: pminfoGetProgramId on our own pid. NSP title 0x01c483a5b2b53000 keeps
+       save:/; anything else (forwarder, hbmenu title-override) roots game saves at
+       sdmc:/switch/usm/save, where the real saves already are. Settings/registry stay on
+       save:/ via USM_DIR, exactly as today. If the query fails, keep save:/. */
+    u64 pid = 0, prog = 0;
+    int have_title = 0;
+    if (R_SUCCEEDED(svcGetProcessId(&pid, CUR_PROCESS_HANDLE)) &&
+        R_SUCCEEDED(pminfoInitialize())) {
+        have_title = R_SUCCEEDED(pminfoGetProgramId(&prog, pid));
+        pminfoExit();
+    }
+    if (have_title) {
+        if (prog != 0 && prog != 0x01c483a5b2b53000ULL) g_save_on_sdmc = 1;
+        vlog("title id %016llx, game saves on %s\n", (unsigned long long)prog,
+             g_save_on_sdmc ? "sdmc:/switch/usm/save" : "save:/");
+    } else {
+        vlog("title id unreadable, game saves stay on save:/\n");
+    }
+    if (g_save_on_sdmc) {
+        mkdir("sdmc:/switch/usm", 0777);
+        mkdir("sdmc:/switch/usm/save", 0777);
+        mkdir("sdmc:/switch/usm/save/Activision", 0777);
+        mkdir("sdmc:/switch/usm/save/Activision/Ultimate Spider-Man", 0777);
+        mkdir("sdmc:/switch/usm/save/Activision/Ultimate Spider-Man/Save", 0777);
+        mkdir("sdmc:/switch/usm/save/Activision/Ultimate Spider-Man/Screenshot", 0777);
+        mkdir("sdmc:/switch/usm/save/shadercache", 0777);
+    }
+
+    /* Read-only mods overlay (mods_overlay.c): the index is built here,
+       after the save mount and before the guest thread, then immutable.
+       options_menu_init runs at GL init, far too late, so the settings.ini
+       mods= key is read directly, with load_settings' romfs fallback.
+       Default on; an absent sdmc:/switch/usm/mods is one failed opendir. */
+    file_recover(USM_DIR "settings.ini");
+    mods_init(mods_setting_enabled(USM_DIR "settings.ini", "romfs:/settings.ini"));
+
     g_image = memalign(0x10000, IMAGE_SIZE);
     vlog("usm_switch memory allocated (image at %p, main at %p)\n", g_image, (void*)&main);
     if (!g_image) {
@@ -207,7 +269,7 @@ int main(int argc, char* argv[]) {
 
     uint32_t entry = load_exe();
     if (!entry) {
-        fatal("Cannot load USM.exe from romfs:/ or " USM_DIR "USM.exe");
+        fatal("Cannot load USM.exe from romfs:/, " USM_DIR "or sdmc:/switch/usm/USM.exe");
     }
 
     GameThreadArgs args = { entry, 0 };
@@ -233,6 +295,5 @@ int main(int argc, char* argv[]) {
     fsdevUnmountDevice("save");
     options_menu_cleanup();
     romfsExit();
-    svcExitProcess();
     return 0;
 }

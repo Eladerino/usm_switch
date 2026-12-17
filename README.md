@@ -12,13 +12,15 @@ A native Nintendo Switch port of **Ultimate Spider-Man (PC, 2005)**, built by st
 - **720p Handheld (1280x720)**: Runs at a solid, locked **30 FPS** at stock Nintendo Switch clocks (1020 MHz CPU / 307 MHz GPU). Delivers crisp 1:1 native pixel mapping on the Switch internal display with zero blurry scaling.
 - **1080p Docked / Enhanced (1920x1080)**: Native full HD 1080p rendering. **Needs overclocking** (e.g., Boost/High CPU clock and High GPU profile via the in-game overlay menu) to achieve a stable **30 FPS**.
 - **Changing Resolutions**: To change internal rendering resolution:
-  1. Open the in-game overlay menu by pressing **Minus (`-`)** (or **L + R + Plus**).
+  1. Open the in-game overlay menu by pressing **Minus (`-`)**.
   2. In the **Graphics** tab, select your preferred resolution (720p Native, 1080p Docked, 544p, or 480p).
   3. Navigate to the **System** tab and select **Save settings to SD** (`[ Press A to Save ]`).
   4. **Restart the game** for the new resolution to take effect.
 - **Frame Generation (Experimental 40 FPS Boost)**: An experimental frame generation mode that synthesizes 10 intermediate frames per second (1 generated frame every 3 real frames) to boost presentation from 30 FPS to 40 FPS.
   > [!WARNING]
   > Frame generation is strictly experimental and does not work smoothly just yet. For the best and smoothest gameplay experience, leave Frame Generation **Off** and play at native 30 FPS.
+
+Note: choosing the 40 FPS frame-rate cap also enables Frame Generation, the game runs 30 real frames per second and presents 40 by blending every 3rd frame with the previous one. There is no 40-real-frames mode on this hardware. The blended frames can ghost slightly on fast motion.
 
 ---
 
@@ -27,14 +29,15 @@ A native Nintendo Switch port of **Ultimate Spider-Man (PC, 2005)**, built by st
 - **Native Horizon OS Execution**: Runs as a standard Homebrew NRO application (`usm_switch.nro`) directly on Nintendo Switch hardware.
 - **High-Definition Rendering (720p / 1080p)**: Native 1280x720 internal rendering for crisp handheld play, with optional 1920x1080 mode for docked play.
 - **Framerate Targets & Overclocking Profiles**: Configurable frame rate caps (20 / 30 / 40 FPS) with integrated official Nintendo GPU performance profiles (Stock 307 MHz / Boost 384 MHz / High 460 MHz) and CPU clocks (Stock 1020 MHz / Boost 1224 MHz / High 1581 MHz / Max 1785 MHz via `clkrst`), automatically restored to stock on exit.
-- **SwitchWaker In-Game Overlay Menu**: Accessible at any moment during gameplay by pressing **Minus (`-`)** or **L + R + Plus**:
-  - **Graphics**: View Distance, Manhattan Fog, Particle Detail, Resolution Mode (720p Crisp / 1080p Docked / 544p / 480p).
-  - **Controls**: Camera Invert X/Y, Stick Sensitivity, HD Rumble, Swap A/B buttons, plus a complete read-only controller button mapping table.
+- **SwitchWaker In-Game Overlay Menu**: Accessible at any moment during gameplay by pressing **Minus (`-`)**. Grouped tabs in the game's comic palette (maroon banners, yellow titles, orange values), with real Switch button icons in the Controller Map:
+  - **Graphics**: Resolution Mode (720p Crisp / 1080p Docked / 544p / 480p), Anti-Aliasing (FXAA), Sharpening, View Distance, and Menu look: Classic, or Comic, which inks the overlay like a comic panel: slanted tabs, yellow caption boxes, a NOW card with the four settings that cost frame rate, a speech-bubble help line and a spider web behind the list (changes at once, saved as `menu_look`).
+  - **Controls**: Camera Stick Sensitivity, Swap A/B buttons, plus a complete controller button mapping table (Swap-aware; camera invert lives in the game's own Options menu).
   - **Performance**: Frame rate cap (20 / 30 / 40 FPS), Frame Generation toggle (Experimental), VSync, On-Screen FPS Counter, GPU Performance Profile, CPU Overclock, Traffic & Pedestrian Density.
-  - **QoL**: Skip intro movies, Fast map pause.
-  - **System**: Save settings to SD (`settings.ini` & `resolution.txt`), Restore player defaults.
-  - **Debug**: Wireframe mode, Session logging (`log.txt`), Available Horizon RAM monitor.
-- **Native Joy-Con & Pro Controller Mapping**: Standard Xbox controller button layout with dedicated buttons for Jump, Web Zip, Web Swing, Attacks, Pause, and Map on Left Stick Click.
+  - **QoL**: Skip intro movies and Fast map pause are shown as not on Switch yet (they had no effect, so they are hidden until they work).
+  - **System**: Save settings to SD, Reset all settings (deletes `settings.ini`, `registry.txt` and `resolution.txt`), Quit Game, plus a read-only Session section showing the build commit, selected clocks, and settings file.
+  - **Debug**: Session logging (`log.txt`), Test prompts (shows the button prompts with real icons), live FPS / frame-time rows.
+  The overlay also shows the build commit on the System tab, applies GPU/CPU clock changes when you release the button (not on every step), and requires Confirm twice within 2 seconds for Quit and Reset.
+- **Native Joy-Con & Pro Controller Mapping**: Native Switch button layout with dedicated buttons for Jump, Web Zip, Web Swing, Attacks, Pause, and Map on Left Stick Click.
 - **Clean In-Game Exit**: Selecting "Quit" from the in-game main menu cleanly restores hardware clocks and exits the application back to Horizon OS / Home menu without freezing.
 - **Full Video & Audio**: Integrated Bink video cutscenes (via FFmpeg) and full 3D positional DirectSound streaming.
 
@@ -56,6 +59,8 @@ A native Nintendo Switch port of **Ultimate Spider-Man (PC, 2005)**, built by st
   pip install capstone
   ```
 - `cmake`, `ninja`, and `git`.
+- **switch-glad** (`sudo dkp-pacman -S switch-glad`): the port links against glad for its OpenGL loader; without it the build fails on a missing `glad/glad.h`. If you install glad into a local prefix instead of the standard portlibs location, pass its include/lib paths to CMake (e.g. `-DCMAKE_C_FLAGS="-I<glad-prefix>/include"` and add `<glad-prefix>/lib` to `CMAKE_EXE_LINKER_FLAGS`).
+- **Linker specs (TEXTREL)**: the link uses a generated specs file (`switch/usm_switch.specs.in` → `usm_switch.specs`) that routes libstdc++/newlib `.rodata` into `.data.rel.ro`. Do not add `-z,notext` to the link, it reintroduces the `2168-0002` startup crash (text relocations into read-only `.rodata`) that this setup eliminates. Verify with `readelf`: the NRO must show no `DT_TEXTREL`.
 
 ---
 
@@ -65,7 +70,7 @@ Follow these exact steps to compile your own working Nintendo Switch NRO from sc
 
 ### Step 1: Clone the Repository
 ```bash
-git clone https://github.com/your-repo/usm_switch.git
+git clone https://github.com/the-deshpande/usm_switch.git
 cd usm_switch
 ```
 
@@ -172,22 +177,22 @@ You can install and run the port in either of two ways:
 
 ## Controls
 
-The port utilizes standard modern Xbox controller layout:
+The port uses the native Switch button layout. Tutorial prompts and the in-game Controls table show Switch buttons (B/A/Y/X/L/R icons, Plus and stick clicks as words); the overlay's Controller Map follows the Swap A/B setting for Jump and Wall Crawl.
 
-| Switch Button | Xbox Equivalent | In-Game Action |
-|---|---|---|
-| **B** (or **A** if swapped) | **A** | **Jump** / Release Web Swing / Confirm |
-| **A** (or **B** if swapped) | **B** | **Wall Crawl** / Web Action / Sprint / Cancel |
-| **Y** | **X** | **Punch** / Light Combo Attack |
-| **X** | **Y** | **Kick** / Heavy Combo Attack |
-| **L / ZL** | **LB / LT** | **Web Zip** |
-| **R / ZR** | **RB / RT** | **Web Swing** / Shoot Web |
-| **Left Stick** | Left Stick | Move Spider-Man / Navigate Menus |
-| **Right Stick** | Right Stick | Rotate Camera |
-| **Left Stick Click (LS)** | Back | **Open City Map** |
-| **Right Stick Click (RS)** | RS Click | **Center Camera Behind Player** |
-| **Plus (`+`)** | Start | **Pause Game** / In-game Menu |
-| **Minus (`-`)** or **L+R+Plus** | — | **SwitchWaker Overlay Menu** (Settings & Performance) |
+| Switch Button | In-Game Action |
+|---|---|
+| **B** (or **A** if swapped) | **Jump** / Release Web Swing / Confirm |
+| **A** (or **B** if swapped) | **Wall Crawl** / Web Action / Sprint / Cancel |
+| **Y** | **Punch** / Light Combo Attack |
+| **X** | **Kick** / Heavy Combo Attack |
+| **L / ZL** | **Web Zip** |
+| **R / ZR** | **Web Swing** / Shoot Web |
+| **Left Stick** | Move Spider-Man / Navigate Menus |
+| **Right Stick** | Rotate Camera |
+| **Left Stick Click (LS)** | **Open City Map** |
+| **Right Stick Click (RS)** | **Center Camera Behind Player** |
+| **Plus (`+`)** | **Pause Game** / In-game Menu |
+| **Minus (`-`)** | **This overlay menu** (Settings & Performance) |
 
 ---
 
@@ -205,4 +210,5 @@ The port utilizes standard modern Xbox controller layout:
 - **SwitchWaker**: Sincere gratitude to the **SwitchWaker** (*The Legend of Zelda: The Wind Waker* Switch decompilation) project and team. Their in-game overlay architecture, options menu design, clkrst / apm hardware clock tuning implementations, and performance profiling methodology directly inspired and formed the foundation for this port's in-game overlay and hardware controls.
 - **Treyarch, Activision & Marvel** for *Ultimate Spider-Man* (2005).
 - **Rinnegatamante** for vitaGL and initial recompilation research.
+- **Kenney**: Switch button icons in tutorial prompts use Kenney's Input Prompts 1.5A (CC0, kenney.nl), vendored with its licence in `tools/button-art/`.
 - **Google DeepMind Antigravity AI**: Developed and engineered the Nintendo Switch port, including crash diagnostics, OpenGL shader pipeline, Horizon memory virtualization, input mapping, and SwitchWaker-inspired UI and overclocking implementations.
